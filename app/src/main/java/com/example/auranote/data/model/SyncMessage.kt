@@ -32,6 +32,15 @@ data class UpdateTitle(
 ) : SyncMessage()
 
 @Serializable
+@SerialName("title_crdt")
+data class TitleCrdtOps(
+    override val senderId: String,
+    val noteId: String,
+    val ops: List<CrdtOp>,
+    val updatedAt: Long
+) : SyncMessage()
+
+@Serializable
 @SerialName("upsert_block")
 data class UpsertBlock(
     override val senderId: String,
@@ -47,6 +56,16 @@ data class UpdateTextBlockHtml(
     val noteId: String,
     val blockId: String,
     val html: String,
+    val updatedAt: Long
+) : SyncMessage()
+
+@Serializable
+@SerialName("text_crdt")
+data class TextBlockCrdtOps(
+    override val senderId: String,
+    val noteId: String,
+    val blockId: String,
+    val ops: List<CrdtOp>,
     val updatedAt: Long
 ) : SyncMessage()
 
@@ -80,6 +99,17 @@ data class UpdateChecklistText(
     val updatedAt: Long
 ) : SyncMessage()
 
+// --- ADD START ---
+@Serializable
+@SerialName("checklist_crdt")
+data class ChecklistCrdtOps(
+    override val senderId: String,
+    val noteId: String,
+    val blockId: String,
+    val ops: List<CrdtOp>,
+    val updatedAt: Long
+) : SyncMessage()
+
 @Serializable
 @SerialName("block_indent")
 data class UpdateBlockIndent(
@@ -101,11 +131,14 @@ data class DeleteBlock(
 fun SyncMessage.targetsNote(noteId: String): Boolean = when (this) {
     is FullNoteSnapshot -> note.id == noteId
     is UpdateTitle -> this.noteId == noteId
+    is TitleCrdtOps -> this.noteId == noteId
     is UpsertBlock -> this.noteId == noteId
     is UpdateTextBlockHtml -> this.noteId == noteId
+    is TextBlockCrdtOps -> this.noteId == noteId
     is UpdateTextBlockFont -> this.noteId == noteId
     is UpdateChecklistChecked -> this.noteId == noteId
     is UpdateChecklistText -> this.noteId == noteId
+    is ChecklistCrdtOps -> this.noteId == noteId
     is UpdateBlockIndent -> this.noteId == noteId
     is DeleteBlock -> this.noteId == noteId
 }
@@ -120,16 +153,68 @@ fun Note.applySyncMessage(message: SyncMessage): Note? {
     return when (message) {
         is FullNoteSnapshot -> {
             val remote = message.note
-            val mergedTitle = when {
-                remote.updatedAt > updatedAt -> remote.title
-                remote.updatedAt == updatedAt && remote.title > title -> remote.title
-                else -> title
-            }
+            val titleEngine = CrdtText(resolveTitleCrdt())
+            titleEngine.mergeSnapshot(remote.resolveTitleCrdt())
+            val mergedTitleCrdt = titleEngine.snapshot()
+            val mergedTitle = titleEngine.toPlainText()
+
             val localById = blocks.associateBy { it.id }
             val mergedBlocks = blocks.map { localBlock ->
                 val remoteBlock = remote.blocks.firstOrNull { it.id == localBlock.id }
                     ?: return@map localBlock
-                if (remoteBlock.updatedAt > localBlock.updatedAt) remoteBlock else localBlock
+                when {
+                    localBlock is TextBlock && remoteBlock is TextBlock -> {
+                        val localCrdtSnapshot = localBlock.resolveTextCrdt()
+                        val remoteCrdtSnapshot = remoteBlock.resolveTextCrdt()
+                        val textEngine = CrdtText(localCrdtSnapshot)
+                        textEngine.mergeSnapshot(remoteCrdtSnapshot)
+                        val mergedCrdtSnapshot = textEngine.snapshot()
+                        val mergedPlain = textEngine.toPlainText()
+
+                        val takeRemoteHtml = when {
+                            remoteBlock.htmlUpdatedAt > localBlock.htmlUpdatedAt -> true
+                            remoteBlock.htmlUpdatedAt == localBlock.htmlUpdatedAt ->
+                                remoteBlock.html > localBlock.html
+                            else -> false
+                        }
+                        val baseHtml = if (takeRemoteHtml) remoteBlock.html else localBlock.html
+                        val baseNodes = if (takeRemoteHtml) remoteCrdtSnapshot.nodes else localCrdtSnapshot.nodes
+                        val mergedHtml = HtmlTextPatcher.applyCrdtDiff(
+                            html = baseHtml,
+                            oldNodes = baseNodes,
+                            newNodes = mergedCrdtSnapshot.nodes
+                        )
+                        val newer = if (remoteBlock.updatedAt > localBlock.updatedAt) remoteBlock else localBlock
+                        localBlock.copy(
+                            html = if (mergedHtml.isEmpty() && mergedPlain.isNotEmpty()) {
+                                HtmlTextPatcher.plainTextToHtml(mergedPlain)
+                            } else {
+                                mergedHtml
+                            },
+                            defaultFont = newer.defaultFont,
+                            textCrdt = mergedCrdtSnapshot,
+                            htmlUpdatedAt = maxOf(localBlock.htmlUpdatedAt, remoteBlock.htmlUpdatedAt),
+                            indentLevel = newer.indentLevel,
+                            updatedAt = maxOf(localBlock.updatedAt, remoteBlock.updatedAt)
+                        )
+                    }
+
+                    localBlock is ChecklistItemBlock && remoteBlock is ChecklistItemBlock -> {
+                        val textEngine = CrdtText(localBlock.resolveTextCrdt())
+                        textEngine.mergeSnapshot(remoteBlock.resolveTextCrdt())
+                        val mergedCrdtSnapshot = textEngine.snapshot()
+                        val newer = if (remoteBlock.updatedAt > localBlock.updatedAt) remoteBlock else localBlock
+                        localBlock.copy(
+                            text = textEngine.toPlainText(),
+                            isChecked = newer.isChecked,
+                            textCrdt = mergedCrdtSnapshot,
+                            indentLevel = newer.indentLevel,
+                            updatedAt = maxOf(localBlock.updatedAt, remoteBlock.updatedAt)
+                        )
+                    }
+
+                    else -> if (remoteBlock.updatedAt > localBlock.updatedAt) remoteBlock else localBlock
+                }
             }.toMutableList()
 
             for (remoteBlock in remote.blocks) {
@@ -140,6 +225,7 @@ fun Note.applySyncMessage(message: SyncMessage): Note? {
 
             val merged = copy(
                 title = mergedTitle,
+                titleCrdt = mergedTitleCrdt,
                 blocks = mergedBlocks.ifEmpty { listOf(TextBlock()) },
                 isShared = true,
                 updatedAt = maxOf(updatedAt, remote.updatedAt)
@@ -151,6 +237,18 @@ fun Note.applySyncMessage(message: SyncMessage): Note? {
             if (title == message.title) null
             else copy(
                 title = message.title,
+                titleCrdt = CrdtText.seed(message.title),
+                updatedAt = maxOf(updatedAt, message.updatedAt)
+            )
+        }
+
+        is TitleCrdtOps -> {
+            if (message.ops.isEmpty()) return null
+            val engine = CrdtText(resolveTitleCrdt())
+            if (!engine.applyRemoteOps(message.ops)) return null
+            copy(
+                title = engine.toPlainText(),
+                titleCrdt = engine.snapshot(),
                 updatedAt = maxOf(updatedAt, message.updatedAt)
             )
         }
@@ -174,10 +272,57 @@ fun Note.applySyncMessage(message: SyncMessage): Note? {
             var changed = false
             val updatedBlocks = blocks.map { block ->
                 if (block is TextBlock && block.id == message.blockId &&
-                    block.html != message.html && message.updatedAt >= block.updatedAt
+                    message.updatedAt >= block.htmlUpdatedAt
                 ) {
-                    changed = true
-                    block.copy(html = message.html, updatedAt = message.updatedAt)
+                    val crdtSnapshot = block.resolveTextCrdt()
+                    val crdtPlain = CrdtText(crdtSnapshot).toPlainText()
+                    val incomingPlain = message.html.htmlToEditablePlainText()
+                    val safeHtml = if (incomingPlain == crdtPlain) {
+                        message.html
+                    } else {
+                        HtmlTextPatcher.patchToPlainText(message.html, crdtPlain)
+                    }
+                    if (safeHtml != block.html || message.updatedAt > block.htmlUpdatedAt) {
+                        changed = true
+                        block.copy(
+                            html = safeHtml,
+                            htmlUpdatedAt = maxOf(block.htmlUpdatedAt, message.updatedAt),
+                            updatedAt = maxOf(block.updatedAt, message.updatedAt)
+                        )
+                    } else {
+                        block
+                    }
+                } else {
+                    block
+                }
+            }
+            if (!changed) null
+            else copy(blocks = updatedBlocks, updatedAt = maxOf(updatedAt, message.updatedAt))
+        }
+
+        is TextBlockCrdtOps -> {
+            if (message.ops.isEmpty()) return null
+            var changed = false
+            val updatedBlocks = blocks.map { block ->
+                if (block is TextBlock && block.id == message.blockId) {
+                    val oldSnapshot = block.resolveTextCrdt()
+                    val engine = CrdtText(oldSnapshot)
+                    if (!engine.applyRemoteOps(message.ops)) {
+                        block
+                    } else {
+                        changed = true
+                        val newSnapshot = engine.snapshot()
+                        val patchedHtml = HtmlTextPatcher.applyCrdtDiff(
+                            html = block.html,
+                            oldNodes = oldSnapshot.nodes,
+                            newNodes = newSnapshot.nodes
+                        )
+                        block.copy(
+                            html = patchedHtml,
+                            textCrdt = newSnapshot,
+                            updatedAt = maxOf(block.updatedAt, message.updatedAt)
+                        )
+                    }
                 } else {
                     block
                 }
@@ -231,7 +376,35 @@ fun Note.applySyncMessage(message: SyncMessage): Note? {
                     block.text != message.text && message.updatedAt >= block.updatedAt
                 ) {
                     changed = true
-                    block.copy(text = message.text, updatedAt = message.updatedAt)
+                    block.copy(
+                        text = message.text,
+                        textCrdt = CrdtText.seed(message.text),
+                        updatedAt = message.updatedAt
+                    )
+                } else {
+                    block
+                }
+            }
+            if (!changed) null
+            else copy(blocks = updatedBlocks, updatedAt = maxOf(updatedAt, message.updatedAt))
+        }
+
+        is ChecklistCrdtOps -> {
+            if (message.ops.isEmpty()) return null
+            var changed = false
+            val updatedBlocks = blocks.map { block ->
+                if (block is ChecklistItemBlock && block.id == message.blockId) {
+                    val engine = CrdtText(block.resolveTextCrdt())
+                    if (!engine.applyRemoteOps(message.ops)) {
+                        block
+                    } else {
+                        changed = true
+                        block.copy(
+                            text = engine.toPlainText(),
+                            textCrdt = engine.snapshot(),
+                            updatedAt = maxOf(block.updatedAt, message.updatedAt)
+                        )
+                    }
                 } else {
                     block
                 }

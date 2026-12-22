@@ -38,7 +38,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -55,12 +54,18 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.auranote.data.model.ChecklistItemBlock
+import com.example.auranote.data.model.CrdtOp
+import com.example.auranote.data.model.CrdtText
 import com.example.auranote.data.model.NoteFontFamily
 import com.example.auranote.data.model.TextBlock
+import com.example.auranote.data.model.resolveTextCrdt
+import com.example.auranote.data.model.resolveTitleCrdt
 import com.example.auranote.ui.theme.ThemeMode
 import com.example.auranote.ui.peers.PeersSheet
 import com.example.auranote.ui.peers.PeersSheetState
@@ -90,7 +95,7 @@ fun EditorScreen(
 
     val noteState by viewModel.note.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
-    val focusRequesters = remember { mutableStateMapOf<String, FocusRequester>() }
+
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
@@ -268,12 +273,39 @@ fun EditorScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 item(key = "note-title") {
+                    val titleCrdt = remember(note.id) { CrdtText(note.resolveTitleCrdt()) }
+                    var titleValue by remember(note.id) {
+                        mutableStateOf(
+                            TextFieldValue(
+                                text = note.title,
+                                selection = TextRange(note.title.length)
+                            )
+                        )
+                    }
+
+                    LaunchedEffect(note.titleCrdt, note.title) {
+                        val remoteSnapshot = note.resolveTitleCrdt()
+                        val startAnchor = titleCrdt.captureCursor(titleValue.selection.start)
+                        val endAnchor = titleCrdt.captureCursor(titleValue.selection.end)
+                        if (titleCrdt.mergeSnapshot(remoteSnapshot)) {
+                            val mergedTitle = titleCrdt.toPlainText()
+                            if (mergedTitle != titleValue.text) {
+                                val nextStart = titleCrdt.resolveCursor(startAnchor).coerceIn(0, mergedTitle.length)
+                                val nextEnd = titleCrdt.resolveCursor(endAnchor).coerceIn(0, mergedTitle.length)
+                                titleValue = TextFieldValue(
+                                    text = mergedTitle,
+                                    selection = TextRange(nextStart, nextEnd)
+                                )
+                            }
+                        }
+                    }
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(bottom = 8.dp)
                     ) {
-                        if (note.title.isEmpty()) {
+                        // --- REPLACE START ---
+                        if (titleValue.text.isEmpty()) {
                             Text(
                                 text = "Title",
                                 style = MaterialTheme.typography.headlineMedium.copy(
@@ -283,8 +315,15 @@ fun EditorScreen(
                             )
                         }
                         BasicTextField(
-                            value = note.title,
-                            onValueChange = viewModel::updateTitle,
+                            value = titleValue,
+                            onValueChange = { next ->
+                                val ops = titleCrdt.applyLocalText(next.text, viewModel.localDeviceId)
+                                titleValue = next
+                                if (ops.isNotEmpty()) {
+                                    viewModel.applyLocalTitleOps(ops)
+                                }
+                            },
+                            // --- REPLACE END ---
                             modifier = Modifier.fillMaxWidth(),
                             textStyle = MaterialTheme.typography.headlineMedium.copy(
                                 color = MaterialTheme.colorScheme.onSurface,
@@ -296,10 +335,7 @@ fun EditorScreen(
                 }
 
                 items(items = note.blocks, key = { it.id }) { block ->
-                    val requester = focusRequesters.getOrPut(block.id) { FocusRequester() }
-                    DisposableEffect(block.id) {
-                        onDispose { focusRequesters.remove(block.id) }
-                    }
+                    val requester = remember(block.id) { FocusRequester() }
 
                     LaunchedEffect(pendingFocusBlockId) {
                         if (pendingFocusBlockId == block.id) {
@@ -312,6 +348,7 @@ fun EditorScreen(
                         is TextBlock -> {
                             RichTextBlockItem(
                                 block = block,
+                                siteId = viewModel.localDeviceId,
                                 focusRequester = requester,
                                 canDelete = note.blocks.size > 1,
                                 onStateReady = { state ->
@@ -326,14 +363,13 @@ fun EditorScreen(
                                     activeTextBlockId = block.id
                                     activeRichTextState = state
                                 },
-                                onHtmlChange = { html ->
-                                    viewModel.updateTextBlockHtml(block.id, html)
-                                },
-                                onHtmlFlush = { html ->
-                                    viewModel.updateTextBlockHtml(
+                                onBlockOps = { ops, html, htmlChanged, flushImmediately ->
+                                    viewModel.applyLocalTextBlockOps(
                                         blockId = block.id,
+                                        ops = ops,
                                         html = html,
-                                        flushImmediately = true
+                                        htmlChanged = htmlChanged,
+                                        flushImmediately = flushImmediately
                                     )
                                 },
                                 onDelete = {
@@ -345,6 +381,7 @@ fun EditorScreen(
                         is ChecklistItemBlock -> {
                             ChecklistRow(
                                 item = block,
+                                siteId = viewModel.localDeviceId,
                                 focusRequester = requester,
                                 onFocused = {
                                     activeBlockId = block.id
@@ -354,8 +391,8 @@ fun EditorScreen(
                                 onCheckedChange = { checked ->
                                     viewModel.toggleChecklistItem(block.id, checked)
                                 },
-                                onTextChange = { text ->
-                                    viewModel.updateChecklistText(block.id, text)
+                                onTextOps = { ops ->
+                                    viewModel.applyLocalChecklistOps(block.id, ops)
                                 },
                                 onAddNext = {
                                     pendingFocusBlockId = viewModel.addChecklistItem(
@@ -387,12 +424,12 @@ fun EditorScreen(
 @Composable
 private fun RichTextBlockItem(
     block: TextBlock,
+    siteId: String,
     focusRequester: FocusRequester,
     canDelete: Boolean,
     onStateReady: (RichTextState) -> Unit,
     onFocused: (RichTextState) -> Unit,
-    onHtmlChange: (String) -> Unit,
-    onHtmlFlush: (String) -> Unit,
+    onBlockOps: (List<CrdtOp>, String, Boolean, Boolean) -> Unit,
     onDelete: () -> Unit
 ) {
     val richTextState = remember(block.id) {
@@ -402,25 +439,37 @@ private fun RichTextBlockItem(
             }
         }
     }
+    val localCrdt = remember(block.id) { CrdtText(block.resolveTextCrdt()) }
     var lastSyncedHtml by remember(block.id) { mutableStateOf(block.html) }
+    var lastEmittedPlain by remember(block.id) { mutableStateOf(richTextState.annotatedString.text) }
     var lastEmittedHtml by remember(block.id) { mutableStateOf(richTextState.toHtml()) }
-    val currentOnHtmlChange by rememberUpdatedState(onHtmlChange)
-    val currentOnHtmlFlush by rememberUpdatedState(onHtmlFlush)
+    val currentOnBlockOps by rememberUpdatedState(onBlockOps)
     val lifecycleOwner = LocalLifecycleOwner.current
+
+    fun flushLocalState(plain: String, html: String, flushImmediately: Boolean) {
+        val plainChanged = plain != lastEmittedPlain
+        val htmlChanged = html != lastEmittedHtml
+        if (!plainChanged && !htmlChanged && !flushImmediately) return
+        val ops = if (plainChanged) localCrdt.applyLocalText(plain, siteId) else emptyList()
+        if (ops.isNotEmpty() || htmlChanged) {
+            lastEmittedPlain = plain
+            lastEmittedHtml = html
+            lastSyncedHtml = html
+            currentOnBlockOps(ops, html, htmlChanged, flushImmediately)
+        }
+    }
 
     LaunchedEffect(richTextState) {
         onStateReady(richTextState)
     }
 
     LaunchedEffect(richTextState, block.id) {
-        snapshotFlow { richTextState.toHtml() }
+        snapshotFlow { richTextState.annotatedString.text to richTextState.toHtml() }
             .distinctUntilChanged()
-            .debounce(150)
-            .collect { html ->
-                if (html != lastEmittedHtml) {
-                    lastEmittedHtml = html
-                    lastSyncedHtml = html
-                    currentOnHtmlChange(html)
+            .debounce(50)
+            .collect { (plain, html) ->
+                if (plain != lastEmittedPlain || html != lastEmittedHtml) {
+                    flushLocalState(plain, html, flushImmediately = false)
                 }
             }
     }
@@ -428,31 +477,48 @@ private fun RichTextBlockItem(
     DisposableEffect(richTextState, block.id, lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
-                val latest = richTextState.toHtml()
-                if (latest != lastEmittedHtml) {
-                    lastEmittedHtml = latest
-                    lastSyncedHtml = latest
-                    currentOnHtmlFlush(latest)
-                }
+                flushLocalState(
+                    plain = richTextState.annotatedString.text,
+                    html = richTextState.toHtml(),
+                    flushImmediately = true
+                )
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            val latest = richTextState.toHtml()
-            if (latest != lastEmittedHtml) {
-                lastEmittedHtml = latest
-                lastSyncedHtml = latest
-                currentOnHtmlFlush(latest)
-            }
+            flushLocalState(
+                plain = richTextState.annotatedString.text,
+                html = richTextState.toHtml(),
+                flushImmediately = true
+            )
         }
     }
 
-    LaunchedEffect(block.html) {
-        if (block.html != lastSyncedHtml) {
-            richTextState.setHtml(block.html)
-            lastSyncedHtml = block.html
-            lastEmittedHtml = richTextState.toHtml()
+    LaunchedEffect(block.html, block.textCrdt) {
+        val remoteSnapshot = block.resolveTextCrdt()
+        val currentPlain = richTextState.annotatedString.text
+        val currentHtml = richTextState.toHtml()
+        if (currentPlain != lastEmittedPlain || currentHtml != lastEmittedHtml) {
+            flushLocalState(currentPlain, currentHtml, flushImmediately = false)
+            return@LaunchedEffect
+        }
+
+        val cursorAnchor = localCrdt.captureCursor(richTextState.selection.end)
+        val crdtChanged = localCrdt.mergeSnapshot(remoteSnapshot)
+        val htmlChangedRemotely = block.html != lastSyncedHtml
+
+        if (crdtChanged || htmlChangedRemotely) {
+            val mergedPlain = localCrdt.toPlainText()
+            if (mergedPlain != currentPlain || htmlChangedRemotely) {
+                richTextState.setHtml(block.html)
+                val targetCursor = localCrdt.resolveCursor(cursorAnchor)
+                    .coerceIn(0, richTextState.annotatedString.text.length)
+                richTextState.selection = TextRange(targetCursor)
+                lastSyncedHtml = block.html
+                lastEmittedPlain = richTextState.annotatedString.text
+                lastEmittedHtml = richTextState.toHtml()
+            }
         }
     }
 

@@ -27,6 +27,8 @@ data class TextBlock(
     override val id: String = UUID.randomUUID().toString(),
     val html: String = "",
     val defaultFont: NoteFontFamily = NoteFontFamily.SANS,
+    val textCrdt: CrdtTextSnapshot = CrdtTextSnapshot(),
+    val htmlUpdatedAt: Long = 0L,
     override val indentLevel: Int = 0,
     override val updatedAt: Long = System.currentTimeMillis()
 ) : NoteBlock()
@@ -37,6 +39,7 @@ data class ChecklistItemBlock(
     override val id: String = UUID.randomUUID().toString(),
     val text: String = "",
     val isChecked: Boolean = false,
+    val textCrdt: CrdtTextSnapshot = CrdtTextSnapshot(),
     override val indentLevel: Int = 0,
     override val updatedAt: Long = System.currentTimeMillis()
 ) : NoteBlock()
@@ -45,11 +48,26 @@ data class ChecklistItemBlock(
 data class Note(
     val id: String = UUID.randomUUID().toString(),
     val title: String = "",
+    val titleCrdt: CrdtTextSnapshot = CrdtTextSnapshot(),
     val blocks: List<NoteBlock> = listOf(TextBlock()),
     val isShared: Boolean = false,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
 )
+private fun CrdtTextSnapshot.isUninitialized(): Boolean =
+    nodes.isEmpty() && pendingInserts.isEmpty() && pendingDeletes.isEmpty()
+
+fun Note.resolveTitleCrdt(): CrdtTextSnapshot =
+    if (titleCrdt.isUninitialized() && title.isNotEmpty()) CrdtText.seed(title) else titleCrdt
+
+fun TextBlock.resolveTextCrdt(): CrdtTextSnapshot {
+    if (!textCrdt.isUninitialized()) return textCrdt
+    val plain = html.htmlToEditablePlainText()
+    return if (plain.isNotEmpty()) CrdtText.seed(plain) else textCrdt
+}
+
+fun ChecklistItemBlock.resolveTextCrdt(): CrdtTextSnapshot =
+    if (textCrdt.isUninitialized() && text.isNotEmpty()) CrdtText.seed(text) else textCrdt
 
 private val HtmlTagRegex = Regex("<[^>]*>")
 private val WhitespaceRegex = Regex("\\s+")

@@ -6,22 +6,29 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.auranote.data.local.NoteRepository
 import com.example.auranote.data.model.ChecklistItemBlock
+import com.example.auranote.data.model.ChecklistCrdtOps
+import com.example.auranote.data.model.CrdtOp
+import com.example.auranote.data.model.CrdtText
 import com.example.auranote.data.model.DeleteBlock
+import com.example.auranote.data.model.HtmlTextPatcher
 import com.example.auranote.data.model.MAX_INDENT_LEVEL
 import com.example.auranote.data.model.Note
 import com.example.auranote.data.model.NoteBlock
 import com.example.auranote.data.model.NoteFontFamily
 import com.example.auranote.data.model.SyncMessage
 import com.example.auranote.data.model.TextBlock
+import com.example.auranote.data.model.TextBlockCrdtOps
+import com.example.auranote.data.model.TitleCrdtOps
 import com.example.auranote.data.model.UpdateBlockIndent
 import com.example.auranote.data.model.UpdateChecklistChecked
-import com.example.auranote.data.model.UpdateChecklistText
 import com.example.auranote.data.model.UpdateTextBlockFont
 import com.example.auranote.data.model.UpdateTextBlockHtml
-import com.example.auranote.data.model.UpdateTitle
 import com.example.auranote.data.model.UpsertBlock
 import com.example.auranote.data.model.applySyncMessage
+import com.example.auranote.data.model.htmlToEditablePlainText
 import com.example.auranote.data.model.isEmptyDraft
+import com.example.auranote.data.model.resolveTextCrdt
+import com.example.auranote.data.model.resolveTitleCrdt
 import com.example.auranote.data.model.targetsNote
 import com.example.auranote.p2p.NoteSyncCoordinator
 import kotlinx.coroutines.Job
@@ -44,9 +51,10 @@ class EditorViewModel(
     private val _isLoading = MutableStateFlow(true)
     val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
 
+    val localDeviceId: String
+        get() = syncCoordinator.localDeviceId
+
     private var saveJob: Job? = null
-    private var titleBroadcastJob: Job? = null
-    private val checklistBroadcastJobs = mutableMapOf<String, Job>()
     private var discardedEmptyNote = false
 
     init {
@@ -100,40 +108,6 @@ class EditorViewModel(
         }
     }
 
-    private fun flushPendingTextBroadcasts() {
-        val current = _note.value ?: return
-        if (titleBroadcastJob?.isActive == true) {
-            titleBroadcastJob?.cancel()
-            titleBroadcastJob = null
-            if (current.isShared) {
-                syncCoordinator.broadcastAsync(
-                    UpdateTitle(
-                        senderId = syncCoordinator.localDeviceId,
-                        noteId = current.id,
-                        title = current.title,
-                        updatedAt = current.updatedAt
-                    )
-                )
-            }
-        }
-        val pendingChecklistIds = checklistBroadcastJobs.filterValues { it.isActive }.keys.toList()
-        for (blockId in pendingChecklistIds) {
-            checklistBroadcastJobs.remove(blockId)?.cancel()
-            val item = current.blocks.firstOrNull { it.id == blockId } as? ChecklistItemBlock ?: continue
-            if (current.isShared) {
-                syncCoordinator.broadcastAsync(
-                    UpdateChecklistText(
-                        senderId = syncCoordinator.localDeviceId,
-                        noteId = current.id,
-                        blockId = item.id,
-                        text = item.text,
-                        updatedAt = item.updatedAt
-                    )
-                )
-            }
-        }
-    }
-
     fun setShared(isShared: Boolean) {
         val current = _note.value ?: return
         if (current.isShared == isShared) return
@@ -153,7 +127,6 @@ class EditorViewModel(
     }
 
     fun flushPendingChanges() {
-        flushPendingTextBroadcasts()
         if (saveJob?.isActive == true) {
             saveJob?.cancel()
             saveJob = null
@@ -162,7 +135,6 @@ class EditorViewModel(
     }
 
     fun flushAndClose() {
-        flushPendingTextBroadcasts()
         saveJob?.cancel()
         val current = _note.value ?: return
         if (current.isEmptyDraft() && !current.isShared) {
@@ -174,7 +146,6 @@ class EditorViewModel(
     }
 
     override fun onCleared() {
-        flushPendingTextBroadcasts()
         saveJob?.cancel()
         if (!discardedEmptyNote) {
             _note.value?.let { current ->
@@ -188,41 +159,85 @@ class EditorViewModel(
         super.onCleared()
     }
 
-    fun updateTitle(title: String) {
+    fun applyLocalTitleOps(ops: List<CrdtOp>) {
+        if (ops.isEmpty()) return
         val now = System.currentTimeMillis()
         val updated = mutateNote { current ->
-            if (current.title == title) current
-            else current.copy(title = title, updatedAt = now)
+            val engine = CrdtText(current.resolveTitleCrdt())
+            if (!engine.applyRemoteOps(ops)) current
+            else current.copy(
+                title = engine.toPlainText(),
+                titleCrdt = engine.snapshot(),
+                updatedAt = now
+            )
         } ?: return
 
-        titleBroadcastJob?.cancel()
-        titleBroadcastJob = viewModelScope.launch {
-            delay(150)
-            broadcastIfShared(
-                UpdateTitle(
-                    senderId = syncCoordinator.localDeviceId,
-                    noteId = updated.id,
-                    title = title,
-                    updatedAt = now
-                )
+        broadcastIfShared(
+            TitleCrdtOps(
+                senderId = syncCoordinator.localDeviceId,
+                noteId = updated.id,
+                ops = ops,
+                updatedAt = now
             )
-        }
+        )
     }
 
-    fun updateTextBlockHtml(
+    fun applyLocalTextBlockOps(
         blockId: String,
+        ops: List<CrdtOp>,
         html: String,
+        htmlChanged: Boolean,
         flushImmediately: Boolean = false
     ) {
+        if (ops.isEmpty() && !htmlChanged) return
         val now = System.currentTimeMillis()
+        var shouldBroadcastHtml = false
+        var broadcastHtmlPayload = html
+
         val updated = mutateNote { current ->
             var changed = false
             val updatedBlocks = current.blocks.map { block ->
-                if (block is TextBlock && block.id == blockId && block.html != html) {
-                    changed = true
-                    block.copy(html = html, updatedAt = now)
+                if (block !is TextBlock || block.id != blockId) return@map block
+
+                val oldSnapshot = block.resolveTextCrdt()
+                val engine = CrdtText(oldSnapshot)
+                val textChanged = ops.isNotEmpty() && engine.applyRemoteOps(ops)
+                val newSnapshot = if (textChanged) engine.snapshot() else oldSnapshot
+                val crdtPlain = engine.toPlainText()
+
+                val expectedPatchedHtml = if (textChanged) {
+                    HtmlTextPatcher.applyCrdtDiff(block.html, oldSnapshot.nodes, newSnapshot.nodes)
                 } else {
+                    block.html
+                }
+
+                val formattingChanged = htmlChanged && if (textChanged) {
+                    HtmlTextPatcher.hasFormattingDifference(expectedPatchedHtml, html)
+                } else {
+                    html != block.html
+                }
+
+                val nextHtml = when {
+                    htmlChanged && html.htmlToEditablePlainText() == crdtPlain -> html
+                    formattingChanged -> HtmlTextPatcher.patchToPlainText(html, crdtPlain)
+                    textChanged -> expectedPatchedHtml
+                    else -> block.html
+                }
+
+                if (!textChanged && !formattingChanged && nextHtml == block.html) {
                     block
+                } else {
+                    changed = true
+                    if (formattingChanged) {
+                        shouldBroadcastHtml = true
+                        broadcastHtmlPayload = nextHtml
+                    }
+                    block.copy(
+                        html = nextHtml,
+                        textCrdt = newSnapshot,
+                        htmlUpdatedAt = if (formattingChanged) now else block.htmlUpdatedAt,
+                        updatedAt = now
+                    )
                 }
             }
             if (!changed) current else current.copy(blocks = updatedBlocks, updatedAt = now)
@@ -234,15 +249,28 @@ class EditorViewModel(
             repository.saveNoteAsync(updated)
         }
 
-        broadcastIfShared(
-            UpdateTextBlockHtml(
-                senderId = syncCoordinator.localDeviceId,
-                noteId = updated.id,
-                blockId = blockId,
-                html = html,
-                updatedAt = now
+        if (ops.isNotEmpty()) {
+            broadcastIfShared(
+                TextBlockCrdtOps(
+                    senderId = syncCoordinator.localDeviceId,
+                    noteId = updated.id,
+                    blockId = blockId,
+                    ops = ops,
+                    updatedAt = now
+                )
             )
-        )
+        }
+        if (shouldBroadcastHtml) {
+            broadcastIfShared(
+                UpdateTextBlockHtml(
+                    senderId = syncCoordinator.localDeviceId,
+                    noteId = updated.id,
+                    blockId = blockId,
+                    html = broadcastHtmlPayload,
+                    updatedAt = now
+                )
+            )
+        }
     }
 
     fun updateTextBlockFont(blockId: String, font: NoteFontFamily) {
@@ -338,34 +366,37 @@ class EditorViewModel(
         )
     }
 
-    fun updateChecklistText(blockId: String, text: String) {
+    fun applyLocalChecklistOps(blockId: String, ops: List<CrdtOp>) {
+        if (ops.isEmpty()) return
         val now = System.currentTimeMillis()
         val updated = mutateNote { current ->
             var changed = false
             val updatedBlocks = current.blocks.map { block ->
-                if (block is ChecklistItemBlock && block.id == blockId && block.text != text) {
-                    changed = true
-                    block.copy(text = text, updatedAt = now)
-                } else {
+                if (block !is ChecklistItemBlock || block.id != blockId) return@map block
+                val engine = CrdtText(block.resolveTextCrdt())
+                if (!engine.applyRemoteOps(ops)) {
                     block
+                } else {
+                    changed = true
+                    block.copy(
+                        text = engine.toPlainText(),
+                        textCrdt = engine.snapshot(),
+                        updatedAt = now
+                    )
                 }
             }
             if (!changed) current else current.copy(blocks = updatedBlocks, updatedAt = now)
         } ?: return
 
-        checklistBroadcastJobs[blockId]?.cancel()
-        checklistBroadcastJobs[blockId] = viewModelScope.launch {
-            delay(150)
-            broadcastIfShared(
-                UpdateChecklistText(
-                    senderId = syncCoordinator.localDeviceId,
-                    noteId = updated.id,
-                    blockId = blockId,
-                    text = text,
-                    updatedAt = now
-                )
+        broadcastIfShared(
+            ChecklistCrdtOps(
+                senderId = syncCoordinator.localDeviceId,
+                noteId = updated.id,
+                blockId = blockId,
+                ops = ops,
+                updatedAt = now
             )
-        }
+        )
     }
 
     fun toggleChecklistItem(blockId: String, isChecked: Boolean) {
@@ -395,7 +426,6 @@ class EditorViewModel(
     }
 
     fun deleteBlock(blockId: String) {
-        checklistBroadcastJobs.remove(blockId)?.cancel()
         val now = System.currentTimeMillis()
         var fallbackBlock: TextBlock? = null
         val updated = mutateNote { current ->

@@ -106,11 +106,14 @@ class NoteSyncCoordinator private constructor(
     private fun SyncMessage.extractNoteId(): String? = when (this) {
         is FullNoteSnapshot -> note.id
         is com.example.auranote.data.model.UpdateTitle -> noteId
+        is com.example.auranote.data.model.TitleCrdtOps -> noteId
         is com.example.auranote.data.model.UpsertBlock -> noteId
         is com.example.auranote.data.model.UpdateTextBlockHtml -> noteId
+        is com.example.auranote.data.model.TextBlockCrdtOps -> noteId
         is com.example.auranote.data.model.UpdateTextBlockFont -> noteId
         is com.example.auranote.data.model.UpdateChecklistChecked -> noteId
         is com.example.auranote.data.model.UpdateChecklistText -> noteId
+        is com.example.auranote.data.model.ChecklistCrdtOps -> noteId
         is com.example.auranote.data.model.UpdateBlockIndent -> noteId
         is com.example.auranote.data.model.DeleteBlock -> noteId
     }
