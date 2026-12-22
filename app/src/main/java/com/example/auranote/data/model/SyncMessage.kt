@@ -70,6 +70,16 @@ data class TextBlockCrdtOps(
 ) : SyncMessage()
 
 @Serializable
+@SerialName("canvas_formatting")
+data class UpdateCanvasFormatting(
+    override val senderId: String,
+    val noteId: String,
+    val blockId: String,
+    val formatting: CanvasFormatting,
+    val updatedAt: Long
+) : SyncMessage()
+
+@Serializable
 @SerialName("text_font")
 data class UpdateTextBlockFont(
     override val senderId: String,
@@ -135,6 +145,7 @@ fun SyncMessage.targetsNote(noteId: String): Boolean = when (this) {
     is UpsertBlock -> this.noteId == noteId
     is UpdateTextBlockHtml -> this.noteId == noteId
     is TextBlockCrdtOps -> this.noteId == noteId
+    is UpdateCanvasFormatting -> this.noteId == noteId
     is UpdateTextBlockFont -> this.noteId == noteId
     is UpdateChecklistChecked -> this.noteId == noteId
     is UpdateChecklistText -> this.noteId == noteId
@@ -185,6 +196,24 @@ fun Note.applySyncMessage(message: SyncMessage): Note? {
                             newNodes = mergedCrdtSnapshot.nodes
                         )
                         val newer = if (remoteBlock.updatedAt > localBlock.updatedAt) remoteBlock else localBlock
+                        val takeRemoteFmt = when {
+                            remoteBlock.formattingUpdatedAt > localBlock.formattingUpdatedAt -> true
+                            remoteBlock.formattingUpdatedAt == localBlock.formattingUpdatedAt ->
+                                remoteBlock.canvasFormatting.spans.size > localBlock.canvasFormatting.spans.size
+                            else -> false
+                        }
+                        val baseFmt = if (takeRemoteFmt) remoteBlock.canvasFormatting else localBlock.canvasFormatting
+                        val baseFmtNodes = if (takeRemoteFmt) remoteCrdtSnapshot.nodes else localCrdtSnapshot.nodes
+                        val remappedFmt = CanvasFormattingOps.remapForCrdt(
+                            formatting = baseFmt,
+                            oldNodes = baseFmtNodes,
+                            newNodes = mergedCrdtSnapshot.nodes
+                        )
+                        val mergedAlignments = if (takeRemoteFmt) {
+                            localBlock.canvasFormatting.lineAlignments + remoteBlock.canvasFormatting.lineAlignments
+                        } else {
+                            remoteBlock.canvasFormatting.lineAlignments + localBlock.canvasFormatting.lineAlignments
+                        }
                         localBlock.copy(
                             html = if (mergedHtml.isEmpty() && mergedPlain.isNotEmpty()) {
                                 HtmlTextPatcher.plainTextToHtml(mergedPlain)
@@ -194,6 +223,8 @@ fun Note.applySyncMessage(message: SyncMessage): Note? {
                             defaultFont = newer.defaultFont,
                             textCrdt = mergedCrdtSnapshot,
                             htmlUpdatedAt = maxOf(localBlock.htmlUpdatedAt, remoteBlock.htmlUpdatedAt),
+                            canvasFormatting = remappedFmt.copy(lineAlignments = mergedAlignments),
+                            formattingUpdatedAt = maxOf(localBlock.formattingUpdatedAt, remoteBlock.formattingUpdatedAt),
                             indentLevel = newer.indentLevel,
                             updatedAt = maxOf(localBlock.updatedAt, remoteBlock.updatedAt)
                         )
@@ -317,11 +348,43 @@ fun Note.applySyncMessage(message: SyncMessage): Note? {
                             oldNodes = oldSnapshot.nodes,
                             newNodes = newSnapshot.nodes
                         )
+                        val remappedFormatting = CanvasFormattingOps.remapForCrdt(
+                            formatting = block.canvasFormatting,
+                            oldNodes = oldSnapshot.nodes,
+                            newNodes = newSnapshot.nodes
+                        )
                         block.copy(
                             html = patchedHtml,
                             textCrdt = newSnapshot,
+                            canvasFormatting = remappedFormatting,
                             updatedAt = maxOf(block.updatedAt, message.updatedAt)
                         )
+                    }
+                } else {
+                    block
+                }
+            }
+            if (!changed) null
+            else copy(blocks = updatedBlocks, updatedAt = maxOf(updatedAt, message.updatedAt))
+        }
+
+        is UpdateCanvasFormatting -> {
+            var changed = false
+            val updatedBlocks = blocks.map { block ->
+                if (block is TextBlock && block.id == message.blockId &&
+                    message.updatedAt >= block.formattingUpdatedAt
+                ) {
+                    val plainLen = CrdtText(block.resolveTextCrdt()).toPlainText().length
+                    val sanitized = CanvasFormattingOps.sanitize(message.formatting, plainLen)
+                    if (sanitized != block.canvasFormatting || message.updatedAt > block.formattingUpdatedAt) {
+                        changed = true
+                        block.copy(
+                            canvasFormatting = sanitized,
+                            formattingUpdatedAt = maxOf(block.formattingUpdatedAt, message.updatedAt),
+                            updatedAt = maxOf(block.updatedAt, message.updatedAt)
+                        )
+                    } else {
+                        block
                     }
                 } else {
                     block

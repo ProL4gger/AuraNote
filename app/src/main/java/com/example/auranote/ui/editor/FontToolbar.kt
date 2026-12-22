@@ -32,7 +32,6 @@ import androidx.compose.material.icons.rounded.FormatItalic
 import androidx.compose.material.icons.rounded.FormatListNumbered
 import androidx.compose.material.icons.rounded.FormatStrikethrough
 import androidx.compose.material.icons.rounded.FormatUnderlined
-import androidx.compose.material.icons.rounded.Notes
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -57,20 +56,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.ParagraphStyle
-import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontStyle
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.auranote.data.model.CanvasAlign
 import com.example.auranote.data.model.MAX_INDENT_LEVEL
 import com.example.auranote.data.model.NoteFontFamily
-import com.mohamedrejeb.richeditor.model.RichTextState
 import kotlin.math.roundToInt
 
 const val MIN_FONT_SIZE_SP = 6
@@ -91,42 +85,45 @@ private val AccentSwatches = listOf(
     Color(0xFF8E24AA)
 )
 
+data class CanvasToolbarState(
+    val isChecklistLine: Boolean = false,
+    val isBulletLine: Boolean = false,
+    val isNumberedLine: Boolean = false,
+    val isBold: Boolean = false,
+    val isItalic: Boolean = false,
+    val isUnderline: Boolean = false,
+    val isStrikethrough: Boolean = false,
+    val fontSizeSp: Int = 16,
+    val colorArgb: Long? = null,
+    val textAlign: CanvasAlign = CanvasAlign.LEFT
+)
+
 @Composable
 fun FontToolbar(
-    richTextState: RichTextState?,
+    state: CanvasToolbarState,
     selectedFont: NoteFontFamily,
     canIndent: Boolean,
     currentIndentLevel: Int,
     onFontSelected: (NoteFontFamily) -> Unit,
+    onFontSizeSelected: (Int) -> Unit,
+    onToggleBold: () -> Unit,
+    onToggleItalic: () -> Unit,
+    onToggleUnderline: () -> Unit,
+    onToggleStrikethrough: () -> Unit,
+    onColorSelected: (Long?) -> Unit,
+    onToggleChecklist: () -> Unit,
+    onToggleBulletList: () -> Unit,
+    onToggleNumberedList: () -> Unit,
+    onAlignSelected: (CanvasAlign) -> Unit,
     onDecreaseIndent: () -> Unit,
     onIncreaseIndent: () -> Unit,
-    onAddTextBlock: () -> Unit,
-    onAddChecklistItem: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val controlsEnabled = richTextState != null
-    val spanStyle = richTextState?.currentSpanStyle
-    val paragraphStyle = richTextState?.currentParagraphStyle
     var showFontMenu by remember { mutableStateOf(false) }
     var showSizeDialog by remember { mutableStateOf(false) }
 
-    val currentSizeSp = (spanStyle?.fontSize
-        ?.takeIf { it.isSp }
-        ?.value
-        ?.roundToInt()
-        ?: 16)
-        .coerceIn(MIN_FONT_SIZE_SP, MAX_FONT_SIZE_SP)
-
-    val currentAlign = paragraphStyle?.textAlign
-    val isLeftAligned = currentAlign == null ||
-            currentAlign == TextAlign.Unspecified ||
-            currentAlign == TextAlign.Left ||
-            currentAlign == TextAlign.Start
-    val isCenterAligned = currentAlign == TextAlign.Center
-    val isRightAligned = currentAlign == TextAlign.Right || currentAlign == TextAlign.End
-
-    val currentColor = spanStyle?.color
-    val isAutoColor = currentColor == null || currentColor == Color.Unspecified
+    val currentSizeSp = state.fontSizeSp.coerceIn(MIN_FONT_SIZE_SP, MAX_FONT_SIZE_SP)
+    val isAutoColor = state.colorArgb == null
 
     if (showSizeDialog) {
         FontSizeDialog(
@@ -134,7 +131,7 @@ fun FontToolbar(
             previewFont = selectedFont,
             onDismiss = { showSizeDialog = false },
             onConfirm = { newSize ->
-                richTextState?.addSpanStyle(SpanStyle(fontSize = newSize.sp))
+                onFontSizeSelected(newSize)
                 showSizeDialog = false
             }
         )
@@ -153,26 +150,20 @@ fun FontToolbar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            IconButton(onClick = onAddChecklistItem) {
+            IconToggleButton(
+                checked = state.isChecklistLine,
+                onCheckedChange = { onToggleChecklist() }
+            ) {
                 Icon(
                     imageVector = Icons.Rounded.CheckBox,
-                    contentDescription = "Add checklist item"
-                )
-            }
-            IconButton(onClick = onAddTextBlock) {
-                Icon(
-                    imageVector = Icons.Rounded.Notes,
-                    contentDescription = "Add text block"
+                    contentDescription = "Toggle checklist"
                 )
             }
 
             VerticalDivider(modifier = Modifier.height(24.dp).padding(horizontal = 4.dp))
 
             Box {
-                TextButton(
-                    onClick = { showFontMenu = true },
-                    enabled = controlsEnabled
-                ) {
+                TextButton(onClick = { showFontMenu = true }) {
                     Text(text = selectedFont.label)
                 }
                 DropdownMenu(
@@ -197,19 +188,16 @@ fun FontToolbar(
             }
 
             IconButton(
-                enabled = controlsEnabled && currentSizeSp > MIN_FONT_SIZE_SP,
+                enabled = currentSizeSp > MIN_FONT_SIZE_SP,
                 onClick = {
                     val nextSize = (currentSizeSp - 1).coerceAtLeast(MIN_FONT_SIZE_SP)
-                    richTextState?.addSpanStyle(SpanStyle(fontSize = nextSize.sp))
+                    onFontSizeSelected(nextSize)
                 }
             ) {
                 Icon(Icons.Rounded.Remove, contentDescription = "Decrease font size by 1")
             }
 
-            TextButton(
-                enabled = controlsEnabled,
-                onClick = { showSizeDialog = true }
-            ) {
+            TextButton(onClick = { showSizeDialog = true }) {
                 Text(
                     text = "${currentSizeSp}sp",
                     style = MaterialTheme.typography.labelLarge
@@ -217,10 +205,10 @@ fun FontToolbar(
             }
 
             IconButton(
-                enabled = controlsEnabled && currentSizeSp < MAX_FONT_SIZE_SP,
+                enabled = currentSizeSp < MAX_FONT_SIZE_SP,
                 onClick = {
                     val nextSize = (currentSizeSp + 1).coerceAtMost(MAX_FONT_SIZE_SP)
-                    richTextState?.addSpanStyle(SpanStyle(fontSize = nextSize.sp))
+                    onFontSizeSelected(nextSize)
                 }
             ) {
                 Icon(Icons.Rounded.Add, contentDescription = "Increase font size by 1")
@@ -229,45 +217,29 @@ fun FontToolbar(
             VerticalDivider(modifier = Modifier.height(24.dp).padding(horizontal = 4.dp))
 
             IconToggleButton(
-                checked = spanStyle?.fontWeight == FontWeight.Bold,
-                enabled = controlsEnabled,
-                onCheckedChange = {
-                    richTextState?.toggleSpanStyle(SpanStyle(fontWeight = FontWeight.Bold))
-                }
+                checked = state.isBold,
+                onCheckedChange = { onToggleBold() }
             ) {
                 Icon(Icons.Rounded.FormatBold, contentDescription = "Bold")
             }
 
             IconToggleButton(
-                checked = spanStyle?.fontStyle == FontStyle.Italic,
-                enabled = controlsEnabled,
-                onCheckedChange = {
-                    richTextState?.toggleSpanStyle(SpanStyle(fontStyle = FontStyle.Italic))
-                }
+                checked = state.isItalic,
+                onCheckedChange = { onToggleItalic() }
             ) {
                 Icon(Icons.Rounded.FormatItalic, contentDescription = "Italic")
             }
 
             IconToggleButton(
-                checked = spanStyle?.textDecoration?.contains(TextDecoration.Underline) == true,
-                enabled = controlsEnabled,
-                onCheckedChange = {
-                    richTextState?.toggleSpanStyle(
-                        SpanStyle(textDecoration = TextDecoration.Underline)
-                    )
-                }
+                checked = state.isUnderline,
+                onCheckedChange = { onToggleUnderline() }
             ) {
                 Icon(Icons.Rounded.FormatUnderlined, contentDescription = "Underline")
             }
 
             IconToggleButton(
-                checked = spanStyle?.textDecoration?.contains(TextDecoration.LineThrough) == true,
-                enabled = controlsEnabled,
-                onCheckedChange = {
-                    richTextState?.toggleSpanStyle(
-                        SpanStyle(textDecoration = TextDecoration.LineThrough)
-                    )
-                }
+                checked = state.isStrikethrough,
+                onCheckedChange = { onToggleStrikethrough() }
             ) {
                 Icon(Icons.Rounded.FormatStrikethrough, contentDescription = "Strikethrough")
             }
@@ -292,11 +264,7 @@ fun FontToolbar(
                             },
                             shape = CircleShape
                         )
-                        .clickable(enabled = controlsEnabled) {
-                            if (currentColor != null && currentColor != Color.Unspecified) {
-                                richTextState?.removeSpanStyle(SpanStyle(color = currentColor))
-                            }
-                        }
+                        .clickable { onColorSelected(null) }
                 ) {
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         drawArc(
@@ -315,7 +283,8 @@ fun FontToolbar(
                 }
 
                 AccentSwatches.forEach { swatch ->
-                    val isSelected = currentColor == swatch
+                    val swatchArgb = swatch.toArgb().toLong() and 0xFFFFFFFFL
+                    val isSelected = state.colorArgb == swatchArgb
                     Box(
                         modifier = Modifier
                             .size(24.dp)
@@ -330,9 +299,7 @@ fun FontToolbar(
                                 },
                                 shape = CircleShape
                             )
-                            .clickable(enabled = controlsEnabled) {
-                                richTextState?.addSpanStyle(SpanStyle(color = swatch))
-                            }
+                            .clickable { onColorSelected(swatchArgb) }
                     )
                 }
             }
@@ -340,9 +307,8 @@ fun FontToolbar(
             VerticalDivider(modifier = Modifier.height(24.dp).padding(horizontal = 4.dp))
 
             IconToggleButton(
-                checked = richTextState?.isUnorderedList == true,
-                enabled = controlsEnabled,
-                onCheckedChange = { richTextState?.toggleUnorderedList() }
+                checked = state.isBulletLine,
+                onCheckedChange = { onToggleBulletList() }
             ) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.FormatListBulleted,
@@ -351,39 +317,29 @@ fun FontToolbar(
             }
 
             IconToggleButton(
-                checked = richTextState?.isOrderedList == true,
-                enabled = controlsEnabled,
-                onCheckedChange = { richTextState?.toggleOrderedList() }
+                checked = state.isNumberedLine,
+                onCheckedChange = { onToggleNumberedList() }
             ) {
                 Icon(Icons.Rounded.FormatListNumbered, contentDescription = "Numbered list")
             }
 
             IconToggleButton(
-                checked = isLeftAligned,
-                enabled = controlsEnabled,
-                onCheckedChange = {
-                    richTextState?.addParagraphStyle(ParagraphStyle(textAlign = TextAlign.Left))
-                }
+                checked = state.textAlign == CanvasAlign.LEFT,
+                onCheckedChange = { onAlignSelected(CanvasAlign.LEFT) }
             ) {
                 Icon(Icons.Rounded.FormatAlignLeft, contentDescription = "Align left")
             }
 
             IconToggleButton(
-                checked = isCenterAligned,
-                enabled = controlsEnabled,
-                onCheckedChange = {
-                    richTextState?.addParagraphStyle(ParagraphStyle(textAlign = TextAlign.Center))
-                }
+                checked = state.textAlign == CanvasAlign.CENTER,
+                onCheckedChange = { onAlignSelected(CanvasAlign.CENTER) }
             ) {
                 Icon(Icons.Rounded.FormatAlignCenter, contentDescription = "Align center")
             }
 
             IconToggleButton(
-                checked = isRightAligned,
-                enabled = controlsEnabled,
-                onCheckedChange = {
-                    richTextState?.addParagraphStyle(ParagraphStyle(textAlign = TextAlign.Right))
-                }
+                checked = state.textAlign == CanvasAlign.RIGHT,
+                onCheckedChange = { onAlignSelected(CanvasAlign.RIGHT) }
             ) {
                 Icon(Icons.Rounded.FormatAlignRight, contentDescription = "Align right")
             }

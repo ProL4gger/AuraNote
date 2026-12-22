@@ -1,24 +1,27 @@
 package com.example.auranote.ui.editor
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.BrightnessAuto
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Share
@@ -38,45 +41,46 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.input.TextFieldValue
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.example.auranote.data.model.ChecklistItemBlock
-import com.example.auranote.data.model.CrdtOp
+import com.example.auranote.data.model.CanvasAlign
+import com.example.auranote.data.model.CanvasFormatting
+import com.example.auranote.data.model.CanvasFormattingOps
+import com.example.auranote.data.model.CanvasStyleSpan
+import com.example.auranote.data.model.CanvasTypingStyle
 import com.example.auranote.data.model.CrdtText
-import com.example.auranote.data.model.NoteFontFamily
-import com.example.auranote.data.model.TextBlock
+import com.example.auranote.data.model.CrdtTextSnapshot
 import com.example.auranote.data.model.resolveTextCrdt
 import com.example.auranote.data.model.resolveTitleCrdt
-import com.example.auranote.ui.theme.ThemeMode
+import com.example.auranote.data.model.toCanvasBlock
+import com.example.auranote.p2p.SocketLinkState
 import com.example.auranote.ui.peers.PeersSheet
 import com.example.auranote.ui.peers.PeersSheetState
-import com.example.auranote.p2p.SocketLinkState
-import com.mohamedrejeb.richeditor.model.RichTextState
-import com.mohamedrejeb.richeditor.ui.BasicRichTextEditor
-import kotlinx.coroutines.FlowPreview
-import kotlinx.coroutines.flow.debounce
-import kotlinx.coroutines.flow.distinctUntilChanged
-
-
+import com.example.auranote.ui.theme.ThemeMode
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -95,14 +99,17 @@ fun EditorScreen(
 
     val noteState by viewModel.note.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
-
     val snackbarHostState = remember { SnackbarHostState() }
-    val scope = rememberCoroutineScope()
+    val bodyFocusRequester = remember(noteId) { FocusRequester() }
+    val scrollState = rememberScrollState()
+    val canvasTapInteraction = remember { MutableInteractionSource() }
+    val density = LocalDensity.current
+    var bodyIsFocused by remember(noteId) { mutableStateOf(false) }
+    var latestCursorRect by remember(noteId) { mutableStateOf<Rect?>(null) }
+    var titleAreaHeightPx by remember(noteId) { mutableIntStateOf(0) }
+    var scrollRequestTrigger by remember(noteId) { mutableIntStateOf(0) }
+    var lastViewportHeightPx by remember(noteId) { mutableFloatStateOf(0f) }
 
-    var activeBlockId by remember(noteId) { mutableStateOf<String?>(null) }
-    var activeTextBlockId by remember(noteId) { mutableStateOf<String?>(null) }
-    var activeRichTextState by remember(noteId) { mutableStateOf<RichTextState?>(null) }
-    var pendingFocusBlockId by remember(noteId) { mutableStateOf<String?>(null) }
     var showPeersSheet by remember(noteId) { mutableStateOf(false) }
 
     val handleBack = {
@@ -130,18 +137,231 @@ fun EditorScreen(
     }
 
     val note = noteState
-    val activeBlock = note?.blocks?.find { it.id == activeBlockId }
-    val activeFont = (note?.blocks?.find { it.id == activeTextBlockId } as? TextBlock)
-        ?.defaultFont
-        ?: NoteFontFamily.SANS
+    val canvasBlock = remember(note?.id, note?.blocks) { note?.toCanvasBlock() }
+    val titleCrdt = remember(note?.id) {
+        CrdtText(note?.resolveTitleCrdt() ?: CrdtTextSnapshot())
+    }
+    val bodyCrdt = remember(note?.id) {
+        CrdtText(canvasBlock?.resolveTextCrdt() ?: CrdtTextSnapshot())
+    }
+    var bodyCrdtVersion by remember(note?.id) { mutableIntStateOf(0) }
 
-    LaunchedEffect(note?.blocks) {
-        val currentBlocks = note?.blocks ?: return@LaunchedEffect
-        if (activeBlockId != null && currentBlocks.none { it.id == activeBlockId }) {
-            activeBlockId = null
-            activeTextBlockId = null
-            activeRichTextState = null
+    var titleValue by remember(note?.id) {
+        val initialTitle = titleCrdt.toPlainText()
+        mutableStateOf(
+            TextFieldValue(
+                text = initialTitle,
+                selection = TextRange(initialTitle.length)
+            )
+        )
+    }
+
+    var bodyValue by remember(note?.id) {
+        val initialBody = bodyCrdt.toPlainText()
+        mutableStateOf(
+            TextFieldValue(
+                text = initialBody,
+                selection = TextRange(initialBody.length)
+            )
+        )
+    }
+
+    var localFormatting by remember(note?.id) {
+        mutableStateOf(canvasBlock?.canvasFormatting ?: CanvasFormatting())
+    }
+    var lastSyncedFormattingTs by remember(note?.id) {
+        mutableLongStateOf(canvasBlock?.formattingUpdatedAt ?: 0L)
+    }
+    var pendingTypingStyle by remember(note?.id) {
+        mutableStateOf<CanvasTypingStyle?>(null)
+    }
+
+    LaunchedEffect(note?.titleCrdt) {
+        val remoteSnapshot = note?.resolveTitleCrdt() ?: return@LaunchedEffect
+        val startAnchor = titleCrdt.captureCursor(titleValue.selection.start)
+        val endAnchor = titleCrdt.captureCursor(titleValue.selection.end)
+        if (titleCrdt.mergeSnapshot(remoteSnapshot)) {
+            val mergedTitle = titleCrdt.toPlainText()
+            if (mergedTitle != titleValue.text) {
+                val nextStart = titleCrdt.resolveCursor(startAnchor).coerceIn(0, mergedTitle.length)
+                val nextEnd = titleCrdt.resolveCursor(endAnchor).coerceIn(0, mergedTitle.length)
+                titleValue = TextFieldValue(
+                    text = mergedTitle,
+                    selection = TextRange(nextStart, nextEnd)
+                )
+            }
         }
+    }
+
+    LaunchedEffect(canvasBlock?.textCrdt, canvasBlock?.canvasFormatting, canvasBlock?.formattingUpdatedAt) {
+        val block = canvasBlock ?: return@LaunchedEffect
+        val remoteSnapshot = block.resolveTextCrdt()
+        val beforeNodes = bodyCrdt.snapshot().nodes
+        val startAnchor = bodyCrdt.captureCursor(bodyValue.selection.start)
+        val endAnchor = bodyCrdt.captureCursor(bodyValue.selection.end)
+        val crdtChanged = bodyCrdt.mergeSnapshot(remoteSnapshot)
+
+        if (crdtChanged) {
+            val afterNodes = bodyCrdt.snapshot().nodes
+            val mergedBody = bodyCrdt.toPlainText()
+            bodyCrdtVersion++
+            localFormatting = if (block.formattingUpdatedAt > lastSyncedFormattingTs) {
+                lastSyncedFormattingTs = block.formattingUpdatedAt
+                CanvasFormattingOps.remapForCrdt(
+                    formatting = block.canvasFormatting,
+                    oldNodes = remoteSnapshot.nodes,
+                    newNodes = afterNodes
+                ).copy(lineAlignments = localFormatting.lineAlignments + block.canvasFormatting.lineAlignments)
+            } else {
+                CanvasFormattingOps.remapForCrdt(
+                    formatting = localFormatting,
+                    oldNodes = beforeNodes,
+                    newNodes = afterNodes
+                )
+            }
+            if (mergedBody != bodyValue.text) {
+                val nextStart = bodyCrdt.resolveCursor(startAnchor).coerceIn(0, mergedBody.length)
+                val nextEnd = bodyCrdt.resolveCursor(endAnchor).coerceIn(0, mergedBody.length)
+                bodyValue = TextFieldValue(
+                    text = mergedBody,
+                    selection = TextRange(nextStart, nextEnd)
+                )
+            }
+        } else if (block.formattingUpdatedAt > lastSyncedFormattingTs) {
+            lastSyncedFormattingTs = block.formattingUpdatedAt
+            localFormatting = block.canvasFormatting
+        }
+    }
+
+    val lineAnchors = remember(bodyCrdtVersion) {
+        CanvasFormattingOps.computeLineAnchors(bodyCrdt.snapshot().nodes)
+    }
+
+    val currentLine = remember(bodyValue.text, bodyValue.selection) {
+        val pos = bodyValue.selection.min
+        parseCanvasLines(bodyValue.text).firstOrNull { pos >= it.start && pos <= it.end }
+    }
+
+    val currentAlign = remember(lineAnchors, currentLine?.index, localFormatting.lineAlignments) {
+        val idx = currentLine?.index ?: 0
+        lineAnchors.getOrNull(idx)?.let { localFormatting.lineAlignments[it] } ?: CanvasAlign.LEFT
+    }
+
+    val activeStyle = pendingTypingStyle ?: remember(localFormatting, bodyValue.selection) {
+        CanvasFormattingOps.resolveTypingStyle(
+            formatting = localFormatting,
+            selectionStart = bodyValue.selection.min,
+            selectionEnd = bodyValue.selection.max
+        )
+    }
+
+    val toolbarState = CanvasToolbarState(
+        isChecklistLine = currentLine?.markerType == ListMarkerType.CHECKLIST,
+        isBulletLine = currentLine?.markerType == ListMarkerType.BULLET,
+        isNumberedLine = currentLine?.markerType == ListMarkerType.NUMBERED,
+        isBold = activeStyle.bold,
+        isItalic = activeStyle.italic,
+        isUnderline = activeStyle.underline,
+        isStrikethrough = activeStyle.strikethrough,
+        fontSizeSp = activeStyle.fontSizeSp ?: 16,
+        colorArgb = activeStyle.colorArgb,
+        textAlign = currentAlign
+    )
+
+    fun commitBodyValue(next: TextFieldValue) {
+        val prev = bodyValue
+        val blockId = canvasBlock?.id
+        if (next.text == prev.text) {
+            if (next.selection != prev.selection) {
+                pendingTypingStyle = null
+            }
+            bodyValue = next
+            return
+        }
+
+        val ops = bodyCrdt.applyLocalText(next.text, viewModel.localDeviceId)
+        val newNodes = bodyCrdt.snapshot().nodes
+        bodyCrdtVersion++
+
+        val shifted = CanvasFormattingOps.shiftForLocalEdit(
+            formatting = localFormatting,
+            oldText = prev.text,
+            newText = next.text,
+            typingStyle = pendingTypingStyle
+        )
+        val nextFormatting = CanvasFormattingOps.inheritAlignmentOnNewline(
+            formatting = shifted,
+            oldText = prev.text,
+            newText = next.text,
+            newNodes = newNodes
+        )
+        val formattingChanged = nextFormatting != localFormatting
+        localFormatting = nextFormatting
+        bodyValue = next
+
+        if (blockId != null && (ops.isNotEmpty() || formattingChanged)) {
+            val newFmtTs = viewModel.applyLocalCanvasOps(
+                blockId = blockId,
+                ops = ops,
+                formatting = if (formattingChanged) nextFormatting else null
+            )
+            if (newFmtTs != null) {
+                lastSyncedFormattingTs = newFmtTs
+            }
+        }
+    }
+
+    fun applyStyleUpdate(
+        transformRange: (List<CanvasStyleSpan>, Int, Int, Int) -> List<CanvasStyleSpan>,
+        updateTyping: (CanvasTypingStyle) -> CanvasTypingStyle
+    ) {
+        val blockId = canvasBlock?.id ?: return
+        if (bodyValue.selection.collapsed) {
+            val base = pendingTypingStyle ?: CanvasFormattingOps.resolveTypingStyle(
+                localFormatting,
+                bodyValue.selection.start,
+                bodyValue.selection.end
+            )
+            pendingTypingStyle = updateTyping(base)
+        } else {
+            val nextSpans = transformRange(
+                localFormatting.spans,
+                bodyValue.selection.min,
+                bodyValue.selection.max,
+                bodyValue.text.length
+            )
+            val nextFormatting = localFormatting.copy(spans = nextSpans)
+            if (nextFormatting != localFormatting) {
+                localFormatting = nextFormatting
+                lastSyncedFormattingTs = viewModel.applyCanvasFormatting(blockId, nextFormatting)
+            }
+        }
+        runCatching { bodyFocusRequester.requestFocus() }
+    }
+
+    fun applyAlignSelection(align: CanvasAlign) {
+        val blockId = canvasBlock?.id ?: return
+        val lines = parseCanvasLines(bodyValue.text)
+        val selMin = bodyValue.selection.min
+        val selMax = bodyValue.selection.max
+        val collapsed = bodyValue.selection.collapsed
+        val targetLines = lines.filter { line ->
+            if (collapsed) selMin >= line.start && selMin <= line.end
+            else line.end >= selMin && line.start < selMax
+        }.ifEmpty { listOfNotNull(lines.lastOrNull()) }
+
+        val nodes = bodyCrdt.snapshot().nodes
+        val nextMap = localFormatting.lineAlignments.toMutableMap()
+        for (line in targetLines) {
+            val anchor = CanvasFormattingOps.lineAnchorForLine(nodes, line.index) ?: continue
+            if (align == CanvasAlign.LEFT) nextMap.remove(anchor) else nextMap[anchor] = align
+        }
+        val nextFormatting = localFormatting.copy(lineAlignments = nextMap)
+        if (nextFormatting != localFormatting) {
+            localFormatting = nextFormatting
+            lastSyncedFormattingTs = viewModel.applyCanvasFormatting(blockId, nextFormatting)
+        }
+        runCatching { bodyFocusRequester.requestFocus() }
     }
 
     Scaffold(
@@ -221,32 +441,101 @@ fun EditorScreen(
         },
         snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
-            if (note != null) {
+            if (note != null && canvasBlock != null) {
                 FontToolbar(
-                    richTextState = activeRichTextState,
-                    selectedFont = activeFont,
-                    canIndent = activeBlock != null,
-                    currentIndentLevel = activeBlock?.indentLevel ?: 0,
+                    state = toolbarState,
+                    selectedFont = canvasBlock.defaultFont,
+                    canIndent = true,
+                    currentIndentLevel = canvasBlock.indentLevel,
                     onFontSelected = { font ->
-                        activeTextBlockId?.let { id ->
-                            viewModel.updateTextBlockFont(id, font)
-                        }
+                        viewModel.updateTextBlockFont(canvasBlock.id, font)
                     },
+                    onFontSizeSelected = { sizeSp ->
+                        applyStyleUpdate(
+                            transformRange = { spans, lo, hi, maxLen ->
+                                CanvasFormattingOps.applyTransform(spans, lo, hi, maxLen) {
+                                    it.copy(fontSizeSp = if (sizeSp == 16) null else sizeSp)
+                                }
+                            },
+                            updateTyping = { it.copy(fontSizeSp = if (sizeSp == 16) null else sizeSp) }
+                        )
+                    },
+                    onToggleBold = {
+                        applyStyleUpdate(
+                            transformRange = { spans, lo, hi, maxLen ->
+                                CanvasFormattingOps.toggleBooleanInRange(
+                                    spans, lo, hi, maxLen,
+                                    getter = { it.bold },
+                                    setter = { s, v -> s.copy(bold = v) }
+                                )
+                            },
+                            updateTyping = { it.copy(bold = !it.bold) }
+                        )
+                    },
+                    onToggleItalic = {
+                        applyStyleUpdate(
+                            transformRange = { spans, lo, hi, maxLen ->
+                                CanvasFormattingOps.toggleBooleanInRange(
+                                    spans, lo, hi, maxLen,
+                                    getter = { it.italic },
+                                    setter = { s, v -> s.copy(italic = v) }
+                                )
+                            },
+                            updateTyping = { it.copy(italic = !it.italic) }
+                        )
+                    },
+                    onToggleUnderline = {
+                        applyStyleUpdate(
+                            transformRange = { spans, lo, hi, maxLen ->
+                                CanvasFormattingOps.toggleBooleanInRange(
+                                    spans, lo, hi, maxLen,
+                                    getter = { it.underline },
+                                    setter = { s, v -> s.copy(underline = v) }
+                                )
+                            },
+                            updateTyping = { it.copy(underline = !it.underline) }
+                        )
+                    },
+                    onToggleStrikethrough = {
+                        applyStyleUpdate(
+                            transformRange = { spans, lo, hi, maxLen ->
+                                CanvasFormattingOps.toggleBooleanInRange(
+                                    spans, lo, hi, maxLen,
+                                    getter = { it.strikethrough },
+                                    setter = { s, v -> s.copy(strikethrough = v) }
+                                )
+                            },
+                            updateTyping = { it.copy(strikethrough = !it.strikethrough) }
+                        )
+                    },
+                    onColorSelected = { colorArgb ->
+                        applyStyleUpdate(
+                            transformRange = { spans, lo, hi, maxLen ->
+                                CanvasFormattingOps.applyTransform(spans, lo, hi, maxLen) {
+                                    it.copy(colorArgb = colorArgb)
+                                }
+                            },
+                            updateTyping = { it.copy(colorArgb = colorArgb) }
+                        )
+                    },
+                    onToggleChecklist = {
+                        commitBodyValue(toggleListMarkerAtSelection(bodyValue, ListMarkerType.CHECKLIST))
+                        runCatching { bodyFocusRequester.requestFocus() }
+                    },
+                    onToggleBulletList = {
+                        commitBodyValue(toggleListMarkerAtSelection(bodyValue, ListMarkerType.BULLET))
+                        runCatching { bodyFocusRequester.requestFocus() }
+                    },
+                    onToggleNumberedList = {
+                        commitBodyValue(toggleListMarkerAtSelection(bodyValue, ListMarkerType.NUMBERED))
+                        runCatching { bodyFocusRequester.requestFocus() }
+                    },
+                    onAlignSelected = ::applyAlignSelection,
                     onDecreaseIndent = {
-                        activeBlockId?.let { id ->
-                            viewModel.changeBlockIndent(id, delta = -1)
-                        }
+                        viewModel.changeBlockIndent(canvasBlock.id, delta = -1)
                     },
                     onIncreaseIndent = {
-                        activeBlockId?.let { id ->
-                            viewModel.changeBlockIndent(id, delta = 1)
-                        }
-                    },
-                    onAddTextBlock = {
-                        pendingFocusBlockId = viewModel.addTextBlock(afterBlockId = activeBlockId)
-                    },
-                    onAddChecklistItem = {
-                        pendingFocusBlockId = viewModel.addChecklistItem(afterBlockId = activeBlockId)
+                        viewModel.changeBlockIndent(canvasBlock.id, delta = 1)
                     },
                     modifier = Modifier
                         .navigationBarsPadding()
@@ -255,7 +544,7 @@ fun EditorScreen(
             }
         }
     ) { innerPadding ->
-        if (note == null) {
+        if (note == null || canvasBlock == null) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -265,46 +554,86 @@ fun EditorScreen(
                 CircularProgressIndicator()
             }
         } else {
-            LazyColumn(
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(innerPadding),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                    .padding(innerPadding)
             ) {
-                item(key = "note-title") {
-                    val titleCrdt = remember(note.id) { CrdtText(note.resolveTitleCrdt()) }
-                    var titleValue by remember(note.id) {
-                        mutableStateOf(
-                            TextFieldValue(
-                                text = note.title,
-                                selection = TextRange(note.title.length)
-                            )
-                        )
+                val minCanvasHeight = maxHeight
+                val viewportHeightPx = with(density) { maxHeight.toPx() }
+                val contentTopPaddingPx = with(density) { 12.dp.toPx() }
+                val topMarginPx = with(density) { 8.dp.toPx() }
+                val bottomSpacerHeight = (maxHeight * 0.5f).coerceIn(160.dp, 320.dp)
+
+                LaunchedEffect(
+                    latestCursorRect,
+                    bodyIsFocused,
+                    viewportHeightPx,
+                    titleAreaHeightPx,
+                    scrollRequestTrigger
+                ) {
+                    if (!bodyIsFocused || viewportHeightPx <= 0f) {
+                        lastViewportHeightPx = viewportHeightPx
+                        return@LaunchedEffect
+                    }
+                    val cursorRect = latestCursorRect ?: run {
+                        lastViewportHeightPx = viewportHeightPx
+                        return@LaunchedEffect
                     }
 
-                    LaunchedEffect(note.titleCrdt, note.title) {
-                        val remoteSnapshot = note.resolveTitleCrdt()
-                        val startAnchor = titleCrdt.captureCursor(titleValue.selection.start)
-                        val endAnchor = titleCrdt.captureCursor(titleValue.selection.end)
-                        if (titleCrdt.mergeSnapshot(remoteSnapshot)) {
-                            val mergedTitle = titleCrdt.toPlainText()
-                            if (mergedTitle != titleValue.text) {
-                                val nextStart = titleCrdt.resolveCursor(startAnchor).coerceIn(0, mergedTitle.length)
-                                val nextEnd = titleCrdt.resolveCursor(endAnchor).coerceIn(0, mergedTitle.length)
-                                titleValue = TextFieldValue(
-                                    text = mergedTitle,
-                                    selection = TextRange(nextStart, nextEnd)
-                                )
-                            }
+                    val viewportChanged = lastViewportHeightPx > 0f && viewportHeightPx != lastViewportHeightPx
+                    lastViewportHeightPx = viewportHeightPx
+
+                    val bodyTopInContentPx = contentTopPaddingPx + titleAreaHeightPx
+                    val cursorTopInContentPx = bodyTopInContentPx + cursorRect.top
+                    val cursorBottomInContentPx = bodyTopInContentPx + cursorRect.bottom
+                    val comfortZoneBottomPx = viewportHeightPx * 0.90f
+                    val currentScroll = scrollState.value.toFloat()
+
+                    val targetScroll = when {
+                        cursorTopInContentPx - currentScroll < topMarginPx ->
+                            (cursorTopInContentPx - topMarginPx).coerceAtLeast(0f)
+                        cursorBottomInContentPx - currentScroll > comfortZoneBottomPx ->
+                            minOf(
+                                cursorBottomInContentPx - comfortZoneBottomPx,
+                                cursorTopInContentPx - topMarginPx
+                            ).coerceAtLeast(0f)
+                        else -> return@LaunchedEffect
+                    }.roundToInt().coerceIn(0, scrollState.maxValue)
+
+                    if (targetScroll != scrollState.value) {
+                        if (viewportChanged) {
+                            scrollState.scrollTo(targetScroll)
+                        } else {
+                            scrollState.animateScrollTo(targetScroll)
                         }
                     }
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(scrollState)
+                        .heightIn(min = minCanvasHeight)
+                        .clickable(
+                            interactionSource = canvasTapInteraction,
+                            indication = null
+                        ) {
+                            val end = bodyValue.text.length
+                            if (bodyValue.selection != TextRange(end)) {
+                                bodyValue = bodyValue.copy(selection = TextRange(end))
+                                pendingTypingStyle = null
+                            }
+                            scrollRequestTrigger++
+                            runCatching { bodyFocusRequester.requestFocus() }
+                        }
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                ) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(bottom = 8.dp)
+                            .onSizeChanged { titleAreaHeightPx = it.height }
+                            .padding(bottom = 12.dp)
                     ) {
-                        // --- REPLACE START ---
                         if (titleValue.text.isEmpty()) {
                             Text(
                                 text = "Title",
@@ -323,93 +652,48 @@ fun EditorScreen(
                                     viewModel.applyLocalTitleOps(ops)
                                 }
                             },
-                            // --- REPLACE END ---
                             modifier = Modifier.fillMaxWidth(),
+                            singleLine = true,
                             textStyle = MaterialTheme.typography.headlineMedium.copy(
                                 color = MaterialTheme.colorScheme.onSurface,
                                 fontWeight = FontWeight.Bold
                             ),
-                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary)
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                            keyboardActions = KeyboardActions(
+                                onNext = { runCatching { bodyFocusRequester.requestFocus() } }
+                            )
                         )
                     }
-                }
 
-                items(items = note.blocks, key = { it.id }) { block ->
-                    val requester = remember(block.id) { FocusRequester() }
+                    CanvasBodyEditor(
+                        value = bodyValue,
+                        formatting = localFormatting,
+                        lineAnchors = lineAnchors,
+                        onValueChange = { incoming ->
+                            commitBodyValue(processCanvasInput(bodyValue, incoming))
+                        },
+                        onToggleLineChecked = { lineIndex ->
+                            commitBodyValue(toggleCheckedAtLine(bodyValue, lineIndex))
+                        },
+                        focusRequester = bodyFocusRequester,
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(
+                            color = MaterialTheme.colorScheme.onSurface,
+                            fontFamily = canvasBlock.defaultFont.toComposeFontFamily(),
+                            lineHeight = TextUnit.Unspecified,
+                            platformStyle = PlatformTextStyle(includeFontPadding = true)
+                        ),
+                        onCursorRectChanged = { latestCursorRect = it },
+                        onFocusChanged = { bodyIsFocused = it },
+                        modifier = Modifier.padding(start = (canvasBlock.indentLevel * 24).dp)
+                    )
 
-                    LaunchedEffect(pendingFocusBlockId) {
-                        if (pendingFocusBlockId == block.id) {
-                            runCatching { requester.requestFocus() }
-                            pendingFocusBlockId = null
-                        }
-                    }
-
-                    when (block) {
-                        is TextBlock -> {
-                            RichTextBlockItem(
-                                block = block,
-                                siteId = viewModel.localDeviceId,
-                                focusRequester = requester,
-                                canDelete = note.blocks.size > 1,
-                                onStateReady = { state ->
-                                    if (activeBlockId == null) {
-                                        activeBlockId = block.id
-                                        activeTextBlockId = block.id
-                                        activeRichTextState = state
-                                    }
-                                },
-                                onFocused = { state ->
-                                    activeBlockId = block.id
-                                    activeTextBlockId = block.id
-                                    activeRichTextState = state
-                                },
-                                onBlockOps = { ops, html, htmlChanged, flushImmediately ->
-                                    viewModel.applyLocalTextBlockOps(
-                                        blockId = block.id,
-                                        ops = ops,
-                                        html = html,
-                                        htmlChanged = htmlChanged,
-                                        flushImmediately = flushImmediately
-                                    )
-                                },
-                                onDelete = {
-                                    viewModel.deleteBlock(block.id)
-                                }
-                            )
-                        }
-
-                        is ChecklistItemBlock -> {
-                            ChecklistRow(
-                                item = block,
-                                siteId = viewModel.localDeviceId,
-                                focusRequester = requester,
-                                onFocused = {
-                                    activeBlockId = block.id
-                                    activeTextBlockId = null
-                                    activeRichTextState = null
-                                },
-                                onCheckedChange = { checked ->
-                                    viewModel.toggleChecklistItem(block.id, checked)
-                                },
-                                onTextOps = { ops ->
-                                    viewModel.applyLocalChecklistOps(block.id, ops)
-                                },
-                                onAddNext = {
-                                    pendingFocusBlockId = viewModel.addChecklistItem(
-                                        afterBlockId = block.id,
-                                        indentLevel = block.indentLevel
-                                    )
-                                },
-                                onDelete = {
-                                    viewModel.deleteBlock(block.id)
-                                }
-                            )
-                        }
-                    }
+                    Spacer(modifier = Modifier.height(bottomSpacerHeight))
                 }
             }
         }
     }
+
     if (showPeersSheet && note != null) {
         PeersSheet(
             targetNote = note,
@@ -418,156 +702,4 @@ fun EditorScreen(
             onDismiss = { showPeersSheet = false }
         )
     }
-}
-
-@OptIn(FlowPreview::class)
-@Composable
-private fun RichTextBlockItem(
-    block: TextBlock,
-    siteId: String,
-    focusRequester: FocusRequester,
-    canDelete: Boolean,
-    onStateReady: (RichTextState) -> Unit,
-    onFocused: (RichTextState) -> Unit,
-    onBlockOps: (List<CrdtOp>, String, Boolean, Boolean) -> Unit,
-    onDelete: () -> Unit
-) {
-    val richTextState = remember(block.id) {
-        RichTextState().apply {
-            if (block.html.isNotEmpty()) {
-                setHtml(block.html)
-            }
-        }
-    }
-    val localCrdt = remember(block.id) { CrdtText(block.resolveTextCrdt()) }
-    var lastSyncedHtml by remember(block.id) { mutableStateOf(block.html) }
-    var lastEmittedPlain by remember(block.id) { mutableStateOf(richTextState.annotatedString.text) }
-    var lastEmittedHtml by remember(block.id) { mutableStateOf(richTextState.toHtml()) }
-    val currentOnBlockOps by rememberUpdatedState(onBlockOps)
-    val lifecycleOwner = LocalLifecycleOwner.current
-
-    fun flushLocalState(plain: String, html: String, flushImmediately: Boolean) {
-        val plainChanged = plain != lastEmittedPlain
-        val htmlChanged = html != lastEmittedHtml
-        if (!plainChanged && !htmlChanged && !flushImmediately) return
-        val ops = if (plainChanged) localCrdt.applyLocalText(plain, siteId) else emptyList()
-        if (ops.isNotEmpty() || htmlChanged) {
-            lastEmittedPlain = plain
-            lastEmittedHtml = html
-            lastSyncedHtml = html
-            currentOnBlockOps(ops, html, htmlChanged, flushImmediately)
-        }
-    }
-
-    LaunchedEffect(richTextState) {
-        onStateReady(richTextState)
-    }
-
-    LaunchedEffect(richTextState, block.id) {
-        snapshotFlow { richTextState.annotatedString.text to richTextState.toHtml() }
-            .distinctUntilChanged()
-            .debounce(50)
-            .collect { (plain, html) ->
-                if (plain != lastEmittedPlain || html != lastEmittedHtml) {
-                    flushLocalState(plain, html, flushImmediately = false)
-                }
-            }
-    }
-
-    DisposableEffect(richTextState, block.id, lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) {
-                flushLocalState(
-                    plain = richTextState.annotatedString.text,
-                    html = richTextState.toHtml(),
-                    flushImmediately = true
-                )
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-            flushLocalState(
-                plain = richTextState.annotatedString.text,
-                html = richTextState.toHtml(),
-                flushImmediately = true
-            )
-        }
-    }
-
-    LaunchedEffect(block.html, block.textCrdt) {
-        val remoteSnapshot = block.resolveTextCrdt()
-        val currentPlain = richTextState.annotatedString.text
-        val currentHtml = richTextState.toHtml()
-        if (currentPlain != lastEmittedPlain || currentHtml != lastEmittedHtml) {
-            flushLocalState(currentPlain, currentHtml, flushImmediately = false)
-            return@LaunchedEffect
-        }
-
-        val cursorAnchor = localCrdt.captureCursor(richTextState.selection.end)
-        val crdtChanged = localCrdt.mergeSnapshot(remoteSnapshot)
-        val htmlChangedRemotely = block.html != lastSyncedHtml
-
-        if (crdtChanged || htmlChangedRemotely) {
-            val mergedPlain = localCrdt.toPlainText()
-            if (mergedPlain != currentPlain || htmlChangedRemotely) {
-                richTextState.setHtml(block.html)
-                val targetCursor = localCrdt.resolveCursor(cursorAnchor)
-                    .coerceIn(0, richTextState.annotatedString.text.length)
-                richTextState.selection = TextRange(targetCursor)
-                lastSyncedHtml = block.html
-                lastEmittedPlain = richTextState.annotatedString.text
-                lastEmittedHtml = richTextState.toHtml()
-            }
-        }
-    }
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(start = (block.indentLevel * 24).dp),
-        verticalAlignment = Alignment.Top
-    ) {
-        BasicRichTextEditor(
-            state = richTextState,
-            modifier = Modifier
-                .weight(1f)
-                .defaultMinSize(minHeight = 48.dp)
-                .focusRequester(focusRequester)
-                .onFocusChanged { state ->
-                    if (state.isFocused) {
-                        onFocused(richTextState)
-                    }
-                },
-            textStyle = MaterialTheme.typography.bodyLarge.copy(
-                color = MaterialTheme.colorScheme.onSurface,
-                fontFamily = block.defaultFont.toComposeFontFamily()
-            ),
-            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-            decorationBox = { innerTextField ->
-                Box(modifier = Modifier.fillMaxWidth()) {
-                    if (richTextState.annotatedString.text.isEmpty()) {
-                        Text(
-                            text = "Start writing...",
-                            style = MaterialTheme.typography.bodyLarge.copy(
-                                fontFamily = block.defaultFont.toComposeFontFamily()
-                            ),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    innerTextField()
-                }
-            }
-        )
-
-        if (canDelete) {
-            IconButton(onClick = onDelete) {
-                Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = "Delete text block"
-                )
-            }
-        }
-    }
-
 }

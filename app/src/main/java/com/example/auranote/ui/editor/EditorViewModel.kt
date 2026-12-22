@@ -7,6 +7,8 @@ import androidx.lifecycle.viewModelScope
 import com.example.auranote.data.local.NoteRepository
 import com.example.auranote.data.model.ChecklistItemBlock
 import com.example.auranote.data.model.ChecklistCrdtOps
+import com.example.auranote.data.model.CanvasFormatting
+import com.example.auranote.data.model.CanvasFormattingOps
 import com.example.auranote.data.model.CrdtOp
 import com.example.auranote.data.model.CrdtText
 import com.example.auranote.data.model.DeleteBlock
@@ -20,6 +22,7 @@ import com.example.auranote.data.model.TextBlock
 import com.example.auranote.data.model.TextBlockCrdtOps
 import com.example.auranote.data.model.TitleCrdtOps
 import com.example.auranote.data.model.UpdateBlockIndent
+import com.example.auranote.data.model.UpdateCanvasFormatting
 import com.example.auranote.data.model.UpdateChecklistChecked
 import com.example.auranote.data.model.UpdateTextBlockFont
 import com.example.auranote.data.model.UpdateTextBlockHtml
@@ -27,6 +30,7 @@ import com.example.auranote.data.model.UpsertBlock
 import com.example.auranote.data.model.applySyncMessage
 import com.example.auranote.data.model.htmlToEditablePlainText
 import com.example.auranote.data.model.isEmptyDraft
+import com.example.auranote.data.model.normalizeToCanvas
 import com.example.auranote.data.model.resolveTextCrdt
 import com.example.auranote.data.model.resolveTitleCrdt
 import com.example.auranote.data.model.targetsNote
@@ -60,7 +64,11 @@ class EditorViewModel(
     init {
         viewModelScope.launch {
             val loaded = repository.getNote(noteId)
-            _note.value = loaded
+            val normalized = loaded?.normalizeToCanvas()
+            _note.value = normalized
+            if (loaded != null && normalized != null && normalized != loaded) {
+                repository.saveNote(normalized)
+            }
             _isLoading.value = false
         }
         viewModelScope.launch {
@@ -271,6 +279,103 @@ class EditorViewModel(
                 )
             )
         }
+    }
+
+    fun applyLocalCanvasOps(
+        blockId: String,
+        ops: List<CrdtOp>,
+        formatting: CanvasFormatting? = null
+    ): Long? {
+        if (ops.isEmpty() && formatting == null) return null
+        val now = System.currentTimeMillis()
+        var appliedFmtTs: Long? = null
+
+        val updated = mutateNote { current ->
+            var changed = false
+            val updatedBlocks = current.blocks.map { block ->
+                if (block !is TextBlock || block.id != blockId) return@map block
+                val engine = CrdtText(block.resolveTextCrdt())
+                val textChanged = ops.isNotEmpty() && engine.applyRemoteOps(ops)
+                val plain = engine.toPlainText()
+                val nextFmt = formatting?.let { CanvasFormattingOps.sanitize(it, plain.length) }
+                val fmtChanged = nextFmt != null && nextFmt != block.canvasFormatting
+
+                if (!textChanged && !fmtChanged) {
+                    block
+                } else {
+                    changed = true
+                    if (fmtChanged) appliedFmtTs = now
+                    block.copy(
+                        html = if (textChanged) HtmlTextPatcher.plainTextToHtml(plain) else block.html,
+                        textCrdt = if (textChanged) engine.snapshot() else block.textCrdt,
+                        canvasFormatting = nextFmt ?: block.canvasFormatting,
+                        formattingUpdatedAt = if (fmtChanged) now else block.formattingUpdatedAt,
+                        updatedAt = now
+                    )
+                }
+            }
+            if (!changed) current else current.copy(blocks = updatedBlocks, updatedAt = now)
+        } ?: return null
+
+        if (ops.isNotEmpty()) {
+            broadcastIfShared(
+                TextBlockCrdtOps(
+                    senderId = syncCoordinator.localDeviceId,
+                    noteId = updated.id,
+                    blockId = blockId,
+                    ops = ops,
+                    updatedAt = now
+                )
+            )
+        }
+        if (appliedFmtTs != null && formatting != null) {
+            broadcastIfShared(
+                UpdateCanvasFormatting(
+                    senderId = syncCoordinator.localDeviceId,
+                    noteId = updated.id,
+                    blockId = blockId,
+                    formatting = formatting,
+                    updatedAt = now
+                )
+            )
+        }
+        return appliedFmtTs
+    }
+
+    fun applyCanvasFormatting(blockId: String, formatting: CanvasFormatting): Long {
+        val now = System.currentTimeMillis()
+        var sanitizedToSend = formatting
+        val updated = mutateNote { current ->
+            var changed = false
+            val updatedBlocks = current.blocks.map { block ->
+                if (block !is TextBlock || block.id != blockId) return@map block
+                val plainLen = CrdtText(block.resolveTextCrdt()).toPlainText().length
+                val sanitized = CanvasFormattingOps.sanitize(formatting, plainLen)
+                sanitizedToSend = sanitized
+                if (sanitized == block.canvasFormatting) {
+                    block
+                } else {
+                    changed = true
+                    block.copy(
+                        canvasFormatting = sanitized,
+                        formattingUpdatedAt = now,
+                        updatedAt = now
+                    )
+                }
+            }
+            if (!changed) current else current.copy(blocks = updatedBlocks, updatedAt = now)
+        } ?: return now
+
+        broadcastIfShared(
+            UpdateCanvasFormatting(
+                senderId = syncCoordinator.localDeviceId,
+                noteId = updated.id,
+                blockId = blockId,
+                formatting = sanitizedToSend,
+                updatedAt = now
+            )
+        )
+        return now
     }
 
     fun updateTextBlockFont(blockId: String, font: NoteFontFamily) {

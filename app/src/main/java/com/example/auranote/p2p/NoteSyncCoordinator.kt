@@ -110,6 +110,7 @@ class NoteSyncCoordinator private constructor(
         is com.example.auranote.data.model.UpsertBlock -> noteId
         is com.example.auranote.data.model.UpdateTextBlockHtml -> noteId
         is com.example.auranote.data.model.TextBlockCrdtOps -> noteId
+        is com.example.auranote.data.model.UpdateCanvasFormatting -> noteId
         is com.example.auranote.data.model.UpdateTextBlockFont -> noteId
         is com.example.auranote.data.model.UpdateChecklistChecked -> noteId
         is com.example.auranote.data.model.UpdateChecklistText -> noteId
