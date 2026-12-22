@@ -18,7 +18,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.time.Duration.Companion.milliseconds
 
 class P2pSyncService : Service() {
 
@@ -54,9 +57,17 @@ class P2pSyncService : Service() {
         }
 
         if (intent?.action == ACTION_DISCONNECT) {
+            observeJob?.cancel()
             wifiDirectManager.disconnect()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            serviceScope.launch {
+                withTimeoutOrNull(4_000L.milliseconds) {
+                    wifiDirectManager.sessionState.first {
+                        it.connectionState is P2pConnectionState.Idle
+                    }
+                }
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
             return START_NOT_STICKY
         }
 

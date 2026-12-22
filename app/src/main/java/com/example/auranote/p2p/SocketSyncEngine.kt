@@ -70,6 +70,7 @@ class SocketSyncEngine(
     private var sessionGeneration: Long = 0L
 
     private var sessionJob: Job? = null
+    private var closeJob: Job? = null
 
     @Synchronized
     fun start(isGroupOwner: Boolean, hostAddress: String) {
@@ -85,9 +86,12 @@ class SocketSyncEngine(
             return
         }
 
+        val pendingClose = closeJob
         val gen = ++sessionGeneration
         activeMode = requested
         sessionJob = scope.launch {
+            pendingClose?.join()
+            if (gen != sessionGeneration) return@launch
             if (isGroupOwner) {
                 runHost(gen)
             } else {
@@ -117,7 +121,9 @@ class SocketSyncEngine(
 
         _linkState.value = SocketLinkState.Idle
 
-        scope.launch {
+        val previousClose = closeJob
+        closeJob = scope.launch {
+            previousClose?.join()
             runCatching { serverToClose?.close() }
             runCatching { clientSocketToClose?.close() }
             hostConnToClose?.let { closeQuietly(it) }
@@ -336,9 +342,9 @@ class SocketSyncEngine(
     }
 
     private fun closeQuietly(connection: ClientConnection) {
+        runCatching { connection.socket.close() }
         runCatching { connection.reader.close() }
         runCatching { connection.writer.close() }
-        runCatching { connection.socket.close() }
     }
 
     companion object {

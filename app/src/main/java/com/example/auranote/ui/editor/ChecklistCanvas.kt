@@ -43,6 +43,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -52,6 +53,7 @@ import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextGeometricTransform
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
@@ -142,7 +144,7 @@ private data class LineGutterMetrics(
     val lineFontSizeSp: Float,
     val boxSizeSp: Float,
     val totalGutterSp: Float,
-    val letterSpacingSp: Float
+    val nbspScaleX: Float
 )
 
 private fun resolveLineFontSizeSp(
@@ -200,13 +202,13 @@ private fun computeLineGutterMetrics(
         }
         ListMarkerType.NONE -> 0f
     }
-    val nbspAdvanceSp = lineFontSizeSp * nbspWidthEm
-    val letterSpacingSp = (totalGutterSp - nbspAdvanceSp).coerceAtLeast(0f)
+    val nbspAdvanceSp = (lineFontSizeSp * nbspWidthEm).coerceAtLeast(0.1f)
+    val nbspScaleX = (totalGutterSp / nbspAdvanceSp).coerceAtLeast(1f)
     return LineGutterMetrics(
         lineFontSizeSp = lineFontSizeSp,
         boxSizeSp = boxSizeSp,
         totalGutterSp = totalGutterSp,
-        letterSpacingSp = letterSpacingSp
+        nbspScaleX = nbspScaleX
     )
 }
 
@@ -275,7 +277,10 @@ class CanvasVisualTransformation(
                 builder.addStyle(
                     style = SpanStyle(
                         fontSize = metrics.lineFontSizeSp.sp,
-                        letterSpacing = metrics.letterSpacingSp.sp,
+                        fontWeight = FontWeight.Normal,
+                        fontStyle = FontStyle.Normal,
+                        letterSpacing = 0.sp,
+                        textGeometricTransform = TextGeometricTransform(scaleX = metrics.nbspScaleX),
                         textDecoration = TextDecoration.None
                     ),
                     start = line.start,
@@ -561,8 +566,38 @@ fun CanvasBodyEditor(
     val checkedColor = MaterialTheme.colorScheme.onSurfaceVariant
     val lines = remember(value.text) { parseCanvasLines(value.text) }
     val maxListNumber = remember(lines) { lines.maxOfOrNull { it.listNumber } ?: 0 }
+    val density = LocalDensity.current
     val baseFontSizeSp = textStyle.fontSize.takeIf { it.isSp }?.value ?: 16f
-    val nbspWidthEm = if (textStyle.fontFamily == FontFamily.Monospace) 0.60f else 0.25f
+    val textMeasurer = rememberTextMeasurer()
+    val nbspWidthEm = remember(
+        textMeasurer,
+        textStyle.fontFamily,
+        baseFontSizeSp,
+        density.density,
+        density.fontScale
+    ) {
+        val sampleCount = 10
+        val sampleStyle = textStyle.copy(
+            fontSize = baseFontSizeSp.sp,
+            fontWeight = FontWeight.Normal,
+            fontStyle = FontStyle.Normal,
+            letterSpacing = 0.sp,
+            lineHeight = TextUnit.Unspecified,
+            textGeometricTransform = null
+        )
+        val measuredPx = textMeasurer.measure(
+            text = NBSP.toString().repeat(sampleCount),
+            style = sampleStyle,
+            softWrap = false,
+            maxLines = 1
+        ).size.width.toFloat()
+        val baseFontPx = with(density) { baseFontSizeSp.sp.toPx() }
+        if (baseFontPx > 0f && measuredPx > 0f) {
+            (measuredPx / (sampleCount * baseFontPx)).coerceIn(0.15f, 1.0f)
+        } else {
+            if (textStyle.fontFamily == FontFamily.Monospace) 0.60f else 0.25f
+        }
+    }
 
     val visualTransformation = remember(
         checkedColor,
@@ -581,7 +616,7 @@ fun CanvasBodyEditor(
             nbspWidthEm = nbspWidthEm
         )
     }
-    val density = LocalDensity.current
+
     val latestLines by rememberUpdatedState(lines)
     var lastMatchedLayout by remember { mutableStateOf<CachedCanvasLayout?>(null) }
     val latestOnCursorRectChanged by rememberUpdatedState(onCursorRectChanged)
@@ -615,7 +650,10 @@ fun CanvasBodyEditor(
                 }
             },
             decorationBox = { innerTextField ->
-                Box(modifier = Modifier.fillMaxWidth()) {
+                Box(
+                    modifier = Modifier.fillMaxWidth(),
+                    propagateMinConstraints = true
+                ) {
                     if (value.text.isEmpty()) {
                         Text(
                             text = "Start writing...",
