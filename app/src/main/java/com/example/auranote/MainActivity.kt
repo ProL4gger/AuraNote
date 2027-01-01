@@ -13,6 +13,10 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -20,13 +24,18 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.core.app.ActivityCompat
 import android.content.pm.PackageManager
 import androidx.core.content.ContextCompat
+import com.example.auranote.call.VoiceCallManager
 import com.example.auranote.p2p.P2pConnectionState
 import com.example.auranote.p2p.P2pSyncService
 import com.example.auranote.p2p.WifiDirectManager
 import com.example.auranote.p2p.NoteSyncCoordinator
+import com.example.auranote.ui.call.VoiceCallBar
 import com.example.auranote.ui.editor.EditorScreen
 import com.example.auranote.ui.notes.NotesListScreen
 import com.example.auranote.ui.peers.PeersSheetState
@@ -37,7 +46,9 @@ import com.example.auranote.ui.theme.resolveDarkTheme
 class MainActivity : ComponentActivity() {
 
     private lateinit var wifiDirectManager: WifiDirectManager
+    private lateinit var voiceCallManager: VoiceCallManager
     private var permissionGrantedState = mutableStateOf(false)
+    private var micPermissionState = mutableStateOf(false)
     private var askedPermissionBefore = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -45,8 +56,10 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         wifiDirectManager = WifiDirectManager.getInstance(applicationContext)
+        voiceCallManager = VoiceCallManager.getInstance(applicationContext)
         NoteSyncCoordinator.getInstance(applicationContext)
         permissionGrantedState.value = wifiDirectManager.hasPermission()
+        micPermissionState.value = hasRecordAudioPermission()
 
         val prefs = getSharedPreferences("auranote_prefs", Context.MODE_PRIVATE)
         askedPermissionBefore = prefs.getBoolean("asked_nearby_wifi", false)
@@ -59,7 +72,9 @@ class MainActivity : ComponentActivity() {
             var themeMode by rememberSaveable { mutableStateOf(savedTheme) }
             var selectedNoteId by rememberSaveable { mutableStateOf<String?>(null) }
             var hasPermission by permissionGrantedState
+            var hasMicPermission by micPermissionState
             val sessionState by wifiDirectManager.sessionState.collectAsState()
+            val callState by voiceCallManager.callState.collectAsState()
             val isDark = themeMode.resolveDarkTheme()
 
             val permissionLauncher = rememberLauncherForActivityResult(
@@ -76,6 +91,35 @@ class MainActivity : ComponentActivity() {
                 contract = ActivityResultContracts.RequestPermission()
             ) {
                 prefs.edit().putBoolean("asked_notifications", true).apply()
+            }
+            var pendingMicAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+            val micPermissionLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.RequestPermission()
+            ) { granted ->
+                hasMicPermission = granted
+                val action = pendingMicAction
+                pendingMicAction = null
+                if (granted) {
+                    action?.invoke()
+                } else {
+                    voiceCallManager.reportMicrophonePermissionDenied()
+                }
+            }
+            val runWithMicPermission: (() -> Unit) -> Unit = { action ->
+                if (ContextCompat.checkSelfPermission(
+                        this@MainActivity,
+                        Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                ) {
+                    hasMicPermission = true
+                    action()
+                } else {
+                    pendingMicAction = action
+                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
+            }
+            val startOrJoinCall: () -> Unit = {
+                runWithMicPermission { voiceCallManager.startOrJoinCall() }
             }
 
             LaunchedEffect(sessionState.connectionState) {
@@ -118,7 +162,13 @@ class MainActivity : ComponentActivity() {
                         Manifest.permission.NEARBY_WIFI_DEVICES
                     )
 
-            val peersSheetState = remember(hasPermission, permanentlyDenied, sessionState) {
+            val peersSheetState = remember(
+                hasPermission,
+                permanentlyDenied,
+                sessionState,
+                callState,
+                hasMicPermission
+            ) {
                 PeersSheetState(
                     hasPermission = hasPermission,
                     permissionPermanentlyDenied = permanentlyDenied,
@@ -138,31 +188,62 @@ class MainActivity : ComponentActivity() {
                     onStopDiscovery = { wifiDirectManager.stopDiscovery() },
                     onCreateGroup = { wifiDirectManager.createGroup() },
                     onConnectPeer = { address -> wifiDirectManager.connectToPeer(address) },
-                    onDisconnect = { wifiDirectManager.disconnect() }
+                    onDisconnect = { wifiDirectManager.disconnect() },
+                    callState = callState,
+                    hasMicPermission = hasMicPermission,
+                    onStartOrJoinCall = startOrJoinCall,
+                    onLeaveCall = { voiceCallManager.leaveCall() },
+                    onEndCall = { voiceCallManager.endCall() },
+                    onToggleMute = { voiceCallManager.toggleMute() },
+                    onToggleSpeaker = { voiceCallManager.toggleSpeaker() }
                 )
             }
 
             AuraNoteTheme(themeMode = themeMode) {
-                val activeId = selectedNoteId
-                if (activeId == null) {
-                    NotesListScreen(
-                        themeMode = themeMode,
-                        peersSheetState = peersSheetState,
-                        onCycleThemeMode = cycleTheme,
-                        onOpenNote = { id -> selectedNoteId = id }
-                    )
-                } else {
-                    EditorScreen(
-                        noteId = activeId,
-                        themeMode = themeMode,
-                        peersSheetState = peersSheetState,
-                        onCycleThemeMode = cycleTheme,
-                        onNavigateBack = { selectedNoteId = null }
-                    )
+                Box(modifier = Modifier.fillMaxSize()) {
+                    val activeId = selectedNoteId
+                    if (activeId == null) {
+                        NotesListScreen(
+                            themeMode = themeMode,
+                            peersSheetState = peersSheetState,
+                            onCycleThemeMode = cycleTheme,
+                            onOpenNote = { id -> selectedNoteId = id }
+                        )
+                    } else {
+                        EditorScreen(
+                            noteId = activeId,
+                            themeMode = themeMode,
+                            peersSheetState = peersSheetState,
+                            onCycleThemeMode = cycleTheme,
+                            onNavigateBack = { selectedNoteId = null }
+                        )
+                    }
+
+                    if (callState.callActive || callState.localInCall) {
+                        VoiceCallBar(
+                            state = callState,
+                            hasMicPermission = hasMicPermission,
+                            onStartOrJoinCall = startOrJoinCall,
+                            onLeaveCall = { voiceCallManager.leaveCall() },
+                            onEndCall = { voiceCallManager.endCall() },
+                            onToggleMute = { voiceCallManager.toggleMute() },
+                            onToggleSpeaker = { voiceCallManager.toggleSpeaker() },
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .navigationBarsPadding()
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                        )
+                    }
                 }
             }
         }
     }
+
+    private fun hasRecordAudioPermission(): Boolean =
+        ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
 
     override fun onStart() {
         super.onStart()
@@ -178,6 +259,7 @@ class MainActivity : ComponentActivity() {
         } else {
             permissionGrantedState.value = granted
         }
+        micPermissionState.value = hasRecordAudioPermission()
     }
 
     override fun onStop() {

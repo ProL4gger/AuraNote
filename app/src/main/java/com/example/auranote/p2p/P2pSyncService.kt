@@ -13,6 +13,7 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.example.auranote.MainActivity
+import com.example.auranote.call.VoiceCallManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -35,6 +36,7 @@ class P2pSyncService : Service() {
         super.onCreate()
         wifiDirectManager = WifiDirectManager.getInstance(applicationContext)
         NoteSyncCoordinator.getInstance(applicationContext)
+        VoiceCallManager.getInstance(applicationContext)
         notificationManager = getSystemService(NotificationManager::class.java)
         ensureNotificationChannel()
 

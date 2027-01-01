@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
@@ -42,12 +44,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.auranote.call.VoiceCallState
 import com.example.auranote.data.model.Note
 import com.example.auranote.p2p.P2pConnectionState
 import com.example.auranote.p2p.P2pSessionState
 import com.example.auranote.p2p.PeerDevice
 import com.example.auranote.p2p.SocketLinkState
 import com.example.auranote.p2p.SocketSyncEngine
+import com.example.auranote.ui.call.VoiceCallCard
 
 data class PeersSheetState(
     val hasPermission: Boolean,
@@ -59,7 +63,14 @@ data class PeersSheetState(
     val onStopDiscovery: () -> Unit,
     val onCreateGroup: () -> Unit,
     val onConnectPeer: (String) -> Unit,
-    val onDisconnect: () -> Unit
+    val onDisconnect: () -> Unit,
+    val callState: VoiceCallState = VoiceCallState(),
+    val hasMicPermission: Boolean = false,
+    val onStartOrJoinCall: () -> Unit = {},
+    val onLeaveCall: () -> Unit = {},
+    val onEndCall: () -> Unit = {},
+    val onToggleMute: () -> Unit = {},
+    val onToggleSpeaker: () -> Unit = {}
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -80,6 +91,7 @@ fun PeersSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -193,6 +205,15 @@ fun PeersSheet(
                                 state = connection,
                                 socketState = session.socketState,
                                 onDisconnect = sheetState.onDisconnect
+                            )
+                            VoiceCallCard(
+                                state = sheetState.callState,
+                                hasMicPermission = sheetState.hasMicPermission,
+                                onStartOrJoinCall = sheetState.onStartOrJoinCall,
+                                onLeaveCall = sheetState.onLeaveCall,
+                                onEndCall = sheetState.onEndCall,
+                                onToggleMute = sheetState.onToggleMute,
+                                onToggleSpeaker = sheetState.onToggleSpeaker
                             )
                         }
 
