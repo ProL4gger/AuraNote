@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.example.auranote.MainActivity
@@ -19,6 +20,8 @@ import com.example.auranote.MainActivity
  * service is active.
  */
 class VoiceCallService : Service() {
+
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -53,11 +56,34 @@ class VoiceCallService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        acquireWakeLock()
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        releaseWakeLock()
         super.onDestroy()
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val powerManager = getSystemService(PowerManager::class.java) ?: return
+        val lock = powerManager.newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK,
+            "AuraNote:VoiceCall"
+        ).apply {
+            setReferenceCounted(false)
+        }
+        runCatching { lock.acquire() }
+        wakeLock = lock
+    }
+
+    private fun releaseWakeLock() {
+        val lock = wakeLock
+        wakeLock = null
+        if (lock?.isHeld == true) {
+            runCatching { lock.release() }
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

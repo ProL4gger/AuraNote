@@ -1,5 +1,6 @@
 package com.example.auranote.ui.call
 
+import android.os.SystemClock
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -31,6 +32,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -38,6 +44,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.auranote.call.CallParticipant
 import com.example.auranote.call.VoiceCallState
+import kotlinx.coroutines.delay
+import java.util.Locale
 
 @Composable
 fun VoiceCallCard(
@@ -55,6 +63,9 @@ fun VoiceCallCard(
     } else {
         MaterialTheme.colorScheme.surfaceVariant
     }
+    val duration = rememberCallDurationText(
+        state.callStartedAtElapsedMs.takeIf { state.callActive || state.localInCall }
+    )
     Card(
         colors = CardDefaults.cardColors(containerColor = containerColor),
         modifier = modifier.fillMaxWidth()
@@ -80,8 +91,18 @@ fun VoiceCallCard(
                     )
                     val subtitle = when {
                         !state.connectedToGroup -> "Connect to a Wi-Fi Direct group first"
-                        state.localInCall -> "In call • ${state.joinedCount} joined"
-                        state.callActive -> "Call active • ${state.joinedCount} joined • waiting for you"
+                        state.localInCall -> buildString {
+                            append("In call")
+                            if (duration != null) append(" • $duration")
+                            append(" • ${state.joinedCount} joined")
+                        }
+
+                        state.callActive -> buildString {
+                            append("Call active")
+                            if (duration != null) append(" • $duration")
+                            append(" • ${state.joinedCount} joined • waiting for you")
+                        }
+
                         !state.transportReady -> state.statusMessage ?: "Preparing voice channel..."
                         else -> "No internet or cellular signal needed"
                     }
@@ -291,6 +312,9 @@ fun VoiceCallBar(
     onToggleSpeaker: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val duration = rememberCallDurationText(
+        state.callStartedAtElapsedMs.takeIf { state.callActive || state.localInCall }
+    )
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(22.dp),
@@ -320,6 +344,7 @@ fun VoiceCallBar(
                         overflow = TextOverflow.Ellipsis
                     )
                     val subtitle = buildString {
+                        if (duration != null) append("$duration • ")
                         append("${state.joinedCount} in call")
                         if (state.localInCall) {
                             if (state.localMuted) append(" • Muted")
@@ -400,4 +425,20 @@ fun VoiceCallBar(
             }
         }
     }
+}
+
+@Composable
+private fun rememberCallDurationText(startedAtElapsedMs: Long?): String? {
+    if (startedAtElapsedMs == null) return null
+    var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    LaunchedEffect(startedAtElapsedMs) {
+        while (true) {
+            now = SystemClock.elapsedRealtime()
+            delay(500L)
+        }
+    }
+    val totalSeconds = ((now - startedAtElapsedMs).coerceAtLeast(0L)) / 1000L
+    val minutes = totalSeconds / 60L
+    val seconds = totalSeconds % 60L
+    return String.format(Locale.US, "%02d:%02d", minutes, seconds)
 }

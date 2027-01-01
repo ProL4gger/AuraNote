@@ -4,6 +4,8 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.SystemClock
+import android.util.Log
 import androidx.core.content.ContextCompat
 import com.example.auranote.p2p.NoteSyncCoordinator
 import com.example.auranote.p2p.P2pConnectionState
@@ -28,6 +30,7 @@ data class VoiceCallState(
     val localMuted: Boolean = false,
     val speakerOn: Boolean = false,
     val participants: List<CallParticipant> = emptyList(),
+    val callStartedAtElapsedMs: Long? = null,
     val errorMessage: String? = null,
     val statusMessage: String? = null
 ) {
@@ -57,6 +60,9 @@ class VoiceCallManager private constructor(context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val transport = WifiDirectManager.getInstance(appContext)
     private val localDeviceId = NoteSyncCoordinator.getInstance(appContext).localDeviceId
+    private val callNotifier = CallNotifier(appContext)
+
+    private var resumeJoinOnReconnect = false
 
     private val _callState = MutableStateFlow(VoiceCallState())
     val callState: StateFlow<VoiceCallState> = _callState.asStateFlow()
@@ -92,6 +98,11 @@ class VoiceCallManager private constructor(context: Context) {
                     handleLinkChanged(link)
                 }
         }
+        scope.launch {
+            _callState.collect { state ->
+                callNotifier.syncState(state)
+            }
+        }
     }
 
     fun startOrJoinCall() {
@@ -115,9 +126,11 @@ class VoiceCallManager private constructor(context: Context) {
         if (state.localInCall) return
 
         _callState.update { it.copy(errorMessage = null, statusMessage = null) }
+        Log.i(TAG, "startOrJoinCall host=${state.isGroupOwner}")
         if (state.isGroupOwner) {
             hostServer?.startOrJoinFromHost()
         } else {
+            resumeJoinOnReconnect = false
             _callState.update { it.copy(localMuted = false) }
             clientConnection?.requestStartAndJoin()
         }
@@ -125,11 +138,13 @@ class VoiceCallManager private constructor(context: Context) {
 
     fun leaveCall() {
         val state = _callState.value
+        Log.i(TAG, "leaveCall host=${state.isGroupOwner} localInCall=${state.localInCall}")
         if (state.isGroupOwner) {
             if (state.localInCall) {
                 hostServer?.leaveHost()
             }
         } else {
+            resumeJoinOnReconnect = false
             clientConnection?.leave()
             _callState.update { current ->
                 if (current.isGroupOwner) current
@@ -141,6 +156,7 @@ class VoiceCallManager private constructor(context: Context) {
 
     fun endCall() {
         val state = _callState.value
+        Log.i(TAG, "endCall host=${state.isGroupOwner}")
         if (state.isGroupOwner) {
             hostServer?.endCallForAll()
         } else {
@@ -173,10 +189,16 @@ class VoiceCallManager private constructor(context: Context) {
         }
     }
 
+    fun dismissIncomingCallNotification() {
+        callNotifier.dismissForActiveCall()
+    }
+
     private fun handleLinkChanged(link: LinkKey) {
         if (currentLink == link) return
         currentLink = link
+        resumeJoinOnReconnect = false
         stopNetwork()
+        Log.i(TAG, "link changed connected=${link.connected} host=${link.isGroupOwner}")
 
         if (!link.connected) {
             _callState.update { current ->
@@ -201,6 +223,7 @@ class VoiceCallManager private constructor(context: Context) {
                 localInCall = false,
                 localMuted = false,
                 participants = emptyList(),
+                callStartedAtElapsedMs = null,
                 errorMessage = null,
                 statusMessage = "Preparing Wi-Fi Direct voice channel..."
             )
@@ -250,6 +273,7 @@ class VoiceCallManager private constructor(context: Context) {
     }
 
     private fun handleHostServerReady() {
+        Log.i(TAG, "host voice server ready")
         _callState.update { current ->
             if (!current.isGroupOwner) current
             else current.copy(
@@ -262,6 +286,7 @@ class VoiceCallManager private constructor(context: Context) {
     }
 
     private fun handleHostServerError(message: String) {
+        Log.w(TAG, "host voice server error: $message")
         _callState.update { current ->
             if (!current.isGroupOwner) current
             else current.copy(
@@ -307,6 +332,11 @@ class VoiceCallManager private constructor(context: Context) {
                 localInCall = localInCall,
                 localMuted = snapshot.hostMuted,
                 participants = participants,
+                callStartedAtElapsedMs = if (snapshot.callActive) {
+                    state.callStartedAtElapsedMs ?: SystemClock.elapsedRealtime()
+                } else {
+                    null
+                },
                 statusMessage = null
             )
         }
@@ -314,6 +344,7 @@ class VoiceCallManager private constructor(context: Context) {
     }
 
     private fun handleClientReady() {
+        Log.i(TAG, "client voice channel ready")
         _callState.update { current ->
             if (current.isGroupOwner) current
             else current.copy(
@@ -326,6 +357,7 @@ class VoiceCallManager private constructor(context: Context) {
     }
 
     private fun handleClientError(message: String) {
+        Log.w(TAG, "client voice error: $message")
         _callState.update { current ->
             if (current.isGroupOwner) current else current.copy(errorMessage = message)
         }
@@ -334,6 +366,15 @@ class VoiceCallManager private constructor(context: Context) {
     private fun handleClientConnectedState(state: CallControl.State) {
         val current = _callState.value
         if (current.isGroupOwner) return
+
+        if (resumeJoinOnReconnect) {
+            resumeJoinOnReconnect = false
+            if (state.callActive && state.participants.any { it.deviceId == localDeviceId }) {
+                Log.i(TAG, "auto-rejoining call after voice link reconnect")
+                clientConnection?.requestStartAndJoin()
+            }
+        }
+
         val local = state.participants.firstOrNull { it.deviceId == localDeviceId }
         val localInCall = state.callActive && local?.inCall == true
         val localMuted = if (localInCall) current.localMuted else false
@@ -346,6 +387,11 @@ class VoiceCallManager private constructor(context: Context) {
                 localInCall = localInCall,
                 localMuted = localMuted,
                 participants = state.participants,
+                callStartedAtElapsedMs = if (state.callActive) {
+                    existing.callStartedAtElapsedMs ?: SystemClock.elapsedRealtime()
+                } else {
+                    null
+                },
                 statusMessage = null
             )
         }
@@ -357,6 +403,11 @@ class VoiceCallManager private constructor(context: Context) {
     }
 
     private fun handleClientDisconnected() {
+        Log.w(TAG, "client voice link lost; will reconnect")
+        val wasInCall = _callState.value.localInCall
+        if (wasInCall) {
+            resumeJoinOnReconnect = true
+        }
         _callState.update { current ->
             if (current.isGroupOwner) current
             else current.copy(
@@ -433,6 +484,7 @@ class VoiceCallManager private constructor(context: Context) {
     }
 
     private fun handleAudioError(message: String) {
+        Log.w(TAG, "audio error: $message")
         scope.launch {
             val state = _callState.value
             if (!state.localInCall) {
@@ -442,6 +494,7 @@ class VoiceCallManager private constructor(context: Context) {
             if (state.isGroupOwner) {
                 hostServer?.leaveHost()
             } else {
+                resumeJoinOnReconnect = false
                 clientConnection?.leave()
                 _callState.update { current ->
                     if (current.isGroupOwner) current
@@ -490,6 +543,8 @@ class VoiceCallManager private constructor(context: Context) {
     }
 
     companion object {
+        private const val TAG = "AuraNoteCall"
+
         @Volatile
         private var INSTANCE: VoiceCallManager? = null
 

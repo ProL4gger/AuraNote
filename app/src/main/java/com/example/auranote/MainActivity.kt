@@ -49,11 +49,13 @@ class MainActivity : ComponentActivity() {
     private lateinit var voiceCallManager: VoiceCallManager
     private var permissionGrantedState = mutableStateOf(false)
     private var micPermissionState = mutableStateOf(false)
+    private var joinCallRequestedState = mutableStateOf(false)
     private var askedPermissionBefore = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        handleCallIntent(intent)
 
         wifiDirectManager = WifiDirectManager.getInstance(applicationContext)
         voiceCallManager = VoiceCallManager.getInstance(applicationContext)
@@ -73,6 +75,7 @@ class MainActivity : ComponentActivity() {
             var selectedNoteId by rememberSaveable { mutableStateOf<String?>(null) }
             var hasPermission by permissionGrantedState
             var hasMicPermission by micPermissionState
+            var joinCallRequested by joinCallRequestedState
             val sessionState by wifiDirectManager.sessionState.collectAsState()
             val callState by voiceCallManager.callState.collectAsState()
             val isDark = themeMode.resolveDarkTheme()
@@ -120,6 +123,23 @@ class MainActivity : ComponentActivity() {
             }
             val startOrJoinCall: () -> Unit = {
                 runWithMicPermission { voiceCallManager.startOrJoinCall() }
+            }
+
+            LaunchedEffect(
+                joinCallRequested,
+                callState.callActive,
+                callState.transportReady,
+                callState.connectedToGroup
+            ) {
+                if (!joinCallRequested) return@LaunchedEffect
+                if (callState.callActive && callState.transportReady) {
+                    joinCallRequested = false
+                    startOrJoinCall()
+                } else if (!callState.connectedToGroup ||
+                    (callState.transportReady && !callState.callActive)
+                ) {
+                    joinCallRequested = false
+                }
             }
 
             LaunchedEffect(sessionState.connectionState) {
@@ -245,6 +265,18 @@ class MainActivity : ComponentActivity() {
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
 
+    private fun handleCallIntent(intent: Intent?) {
+        if (intent?.action == ACTION_JOIN_CALL) {
+            joinCallRequestedState.value = true
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleCallIntent(intent)
+    }
+
     override fun onStart() {
         super.onStart()
         wifiDirectManager.startListening()
@@ -265,5 +297,9 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         wifiDirectManager.stopListening()
         super.onStop()
+    }
+
+    companion object {
+        const val ACTION_JOIN_CALL = "com.example.auranote.action.JOIN_CALL"
     }
 }

@@ -7,6 +7,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -216,20 +217,42 @@ internal class HostCallServer(
 
     private suspend fun acceptLoop() {
         var server: ServerSocket? = null
+        var lastError: IOException? = null
+        for (attempt in 1..BIND_ATTEMPTS) {
+            if (stopped) return
+            val candidate = ServerSocket()
+            try {
+                candidate.reuseAddress = true
+                candidate.bind(InetSocketAddress(port))
+                server = candidate
+                break
+            } catch (error: IOException) {
+                lastError = error
+                runCatching { candidate.close() }
+                if (attempt < BIND_ATTEMPTS) {
+                    delay(BIND_RETRY_MS)
+                }
+            }
+        }
+        val bound = server
+        if (bound == null) {
+            if (!stopped) {
+                onError("Voice server failed: ${lastError?.message ?: "port $port unavailable"}")
+            }
+            return
+        }
+
         try {
-            server = ServerSocket()
-            server.reuseAddress = true
-            server.bind(InetSocketAddress(port))
             synchronized(lock) {
                 if (stopped) {
-                    runCatching { server.close() }
+                    runCatching { bound.close() }
                     return
                 }
-                serverSocket = server
+                serverSocket = bound
             }
             onReady()
             while (currentCoroutineContext().isActive) {
-                val socket = server.accept()
+                val socket = bound.accept()
                 if (stopped) {
                     runCatching { socket.close() }
                     break
@@ -243,9 +266,9 @@ internal class HostCallServer(
                 onError("Voice server failed: ${error.message ?: "port $port unavailable"}")
             }
         } finally {
-            runCatching { server?.close() }
+            runCatching { bound.close() }
             synchronized(lock) {
-                if (serverSocket === server) {
+                if (serverSocket === bound) {
                     serverSocket = null
                 }
             }
@@ -535,5 +558,7 @@ internal class HostCallServer(
 
     private companion object {
         const val HANDSHAKE_TIMEOUT_MS = 5_000
+        const val BIND_ATTEMPTS = 3
+        const val BIND_RETRY_MS = 250L
     }
 }

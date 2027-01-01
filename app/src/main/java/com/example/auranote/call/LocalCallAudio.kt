@@ -4,11 +4,13 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.util.Log
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AudioEffect
 import android.media.audiofx.AutomaticGainControl
@@ -52,6 +54,31 @@ class LocalCallAudio(
 
     @Volatile
     private var speakerOn = false
+
+    @Volatile
+    private var pausedForFocus = false
+
+    private var audioFocusRequest: AudioFocusRequest? = null
+
+    private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { change ->
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                pausedForFocus = true
+                if (running) {
+                    onError("Audio focus was taken by another app.")
+                }
+            }
+
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                pausedForFocus = true
+            }
+
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                pausedForFocus = false
+            }
+        }
+    }
 
     @Synchronized
     fun start(): Boolean {
@@ -125,12 +152,17 @@ class LocalCallAudio(
         }
 
         try {
+            pausedForFocus = false
             audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
             applyRoute()
+            if (!requestAudioFocus()) {
+                throw IllegalStateException("audio focus unavailable")
+            }
             enableVoiceProcessing(newRecord.audioSessionId)
             newRecord.startRecording()
             newTrack.play()
         } catch (error: Throwable) {
+            abandonAudioFocus()
             effects.forEach { runCatching { it.release() } }
             effects = emptyList()
             runCatching { newRecord.release() }
@@ -147,6 +179,7 @@ class LocalCallAudio(
         playbackQueue.clear()
         captureJob = scope.launch(Dispatchers.IO) { captureLoop(newRecord) }
         playbackJob = scope.launch(Dispatchers.IO) { playbackLoop(newTrack) }
+        Log.i(TAG, "call audio started (speaker=$speakerOn)")
         return true
     }
 
@@ -193,8 +226,35 @@ class LocalCallAudio(
         effects = emptyList()
         runCatching { oldRecord?.release() }
         runCatching { oldTrack?.release() }
+        abandonAudioFocus()
+        pausedForFocus = false
         runCatching { audioManager?.clearCommunicationDevice() }
         runCatching { audioManager?.mode = AudioManager.MODE_NORMAL }
+        Log.i(TAG, "call audio stopped")
+    }
+
+    private fun requestAudioFocus(): Boolean {
+        val manager = audioManager ?: return true
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+            .setAudioAttributes(attrs)
+            .setWillPauseWhenDucked(true)
+            .setOnAudioFocusChangeListener(focusChangeListener)
+            .build()
+        audioFocusRequest = request
+        return manager.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+    }
+
+    private fun abandonAudioFocus() {
+        val manager = audioManager
+        val request = audioFocusRequest
+        audioFocusRequest = null
+        if (manager != null && request != null) {
+            runCatching { manager.abandonAudioFocusRequest(request) }
+        }
     }
 
     private fun enableVoiceProcessing(audioSessionId: Int) {
@@ -227,19 +287,31 @@ class LocalCallAudio(
     }
 
     @SuppressLint("MissingPermission")
+    @Suppress("DEPRECATION")
     private fun applyRoute() {
         val manager = audioManager ?: return
-        val devices = manager.availableCommunicationDevices
-        val wantedType = if (speakerOn) {
-            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+        val devices = runCatching { manager.availableCommunicationDevices }.getOrElse { emptyList() }
+        val preferredTypes = if (speakerOn) {
+            listOf(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
         } else {
-            AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+            listOf(
+                AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                AudioDeviceInfo.TYPE_USB_HEADSET,
+                AudioDeviceInfo.TYPE_BLE_HEADSET,
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+            )
         }
-        val device = devices.firstOrNull { it.type == wantedType }
-            ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-            ?: devices.firstOrNull()
-        if (device != null) {
-            runCatching { manager.setCommunicationDevice(device) }
+        for (type in preferredTypes) {
+            val device = devices.firstOrNull { it.type == type } ?: continue
+            val selected = runCatching { manager.setCommunicationDevice(device) }
+                .getOrDefault(false)
+            if (selected) {
+                Log.i(TAG, "call audio route type=$type")
+                return
+            }
         }
     }
 
@@ -262,7 +334,7 @@ class LocalCallAudio(
                     }
                     if (read > 0) filled += read
                 }
-                if (filled == frame.size && running && !muted) {
+                if (filled == frame.size && running && !muted && !pausedForFocus) {
                     onMicFrame(frame.copyOf())
                 }
             }
@@ -276,7 +348,12 @@ class LocalCallAudio(
     private suspend fun playbackLoop(audioTrack: AudioTrack) {
         try {
             while (currentCoroutineContext().isActive && running) {
-                val frame = playbackQueue.poll(60, TimeUnit.MILLISECONDS) ?: silenceFrame
+                val frame = if (pausedForFocus) {
+                    playbackQueue.clear()
+                    silenceFrame
+                } else {
+                    playbackQueue.poll(60, TimeUnit.MILLISECONDS) ?: silenceFrame
+                }
                 var offset = 0
                 while (offset < frame.size && running && currentCoroutineContext().isActive) {
                     val written = audioTrack.write(
@@ -298,5 +375,9 @@ class LocalCallAudio(
         } catch (error: Throwable) {
             if (running) onError("Audio playback error: ${error.message ?: "unknown"}")
         }
+    }
+
+    private companion object {
+        const val TAG = "AuraNoteCall"
     }
 }
