@@ -7,6 +7,7 @@ import androidx.room.PrimaryKey
 data class NoteEntity(
     @PrimaryKey val id: String,
     val title: String,
+    val titleCrdtJson: String? = null,
     val blocksJson: String,
     val isShared: Boolean,
     val createdAt: Long,

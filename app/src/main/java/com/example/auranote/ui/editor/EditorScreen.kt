@@ -645,7 +645,8 @@ fun EditorScreen(
                         }
                         BasicTextField(
                             value = titleValue,
-                            onValueChange = { next ->
+                            onValueChange = { incoming ->
+                                val next = cleanPastedInput(titleValue, incoming) ?: incoming
                                 val ops = titleCrdt.applyLocalText(next.text, viewModel.localDeviceId)
                                 titleValue = next
                                 if (ops.isNotEmpty()) {

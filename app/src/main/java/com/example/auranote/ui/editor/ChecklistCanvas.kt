@@ -360,6 +360,8 @@ fun processCanvasInput(
         }
     }
 
+    cleanPastedInput(previous, incoming)?.let { return it }
+
     if (incoming.text.length == previous.text.length + 1) {
         val candidatePos = if (
             incoming.selection.collapsed &&

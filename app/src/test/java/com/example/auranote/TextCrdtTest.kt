@@ -1,6 +1,8 @@
 package com.example.auranote
 
 import com.example.auranote.data.model.CrdtText
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TextCrdtTest {
